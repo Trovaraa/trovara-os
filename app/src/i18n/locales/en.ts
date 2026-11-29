@@ -1311,6 +1311,7 @@ export default {
       created: 'Created',
       printQr: 'Print QR',
       priceOnRequest: 'Price on request',
+      deliveryFee: 'Delivery fee',
       cancel: 'Cancel',
       viewCustomer: 'View customer',
       customer: 'Customer',

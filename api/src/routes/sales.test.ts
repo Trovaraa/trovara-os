@@ -139,7 +139,9 @@ vi.mock('../lib/order-payments.js', () => ({
 
 vi.mock('../lib/paystack.js', () => ({
   authorizationUrlFromAccessCode: vi.fn(),
+  initializeTransaction: vi.fn(),
   isPaystackConfigured: vi.fn(() => true),
+  PAYSTACK_REQUEST_TIMEOUT_MS: 10_000,
   verifyTransaction: vi.fn(),
 }))
 

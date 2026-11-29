@@ -49,13 +49,13 @@ paystackRoutes.post('/webhook', async (c) => {
     const amountKobo = data?.amount
     const currency = data?.currency ?? 'NGN'
 
-    if (!reference || amountKobo == null) {
-      return c.json({ error: 'Missing reference or amount' }, 400)
+    if (!reference || typeof amountKobo !== 'number' || !Number.isSafeInteger(amountKobo) || amountKobo <= 0) {
+      return c.json({ error: 'Missing reference or invalid amount' }, 400)
     }
 
     const result = await applySuccessfulPayment({
       reference,
-      amountKobo: Math.round(Number(amountKobo)),
+      amountKobo,
       currency,
       providerEventId: data?.id != null ? String(data.id) : undefined,
       raw: data,

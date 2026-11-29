@@ -139,7 +139,7 @@ export function securityMiddleware() {
         return allowedOrigins.includes(origin) ? origin : null
       },
       credentials: true,
-      allowMethods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowHeaders: ['Content-Type', 'X-CSRF-Token', 'X-Request-ID'],
       exposeHeaders: ['X-Request-ID', 'Retry-After'],
     }),

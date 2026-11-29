@@ -16,6 +16,7 @@ export type InvoiceSnapshot = {
   source?: string
   paymentReference?: string
   lines?: InvoiceSnapshotLine[]
+  deliveryFeeKobo?: number
   amountKobo?: number
   currency?: string
   paidAt?: string
@@ -104,6 +105,7 @@ export function renderInvoiceHtml(params: {
       ${lineRows || '<tr><td colspan="4">No line items</td></tr>'}
     </tbody>
   </table>
+  ${snap.deliveryFeeKobo != null ? `<p class="num">Delivery fee ${escapeHtml(formatNaira(snap.deliveryFeeKobo, currency))}</p>` : ''}
   <p class="total">Total ${escapeHtml(formatNaira(amountKobo, currency))}</p>
   <div class="footer">
     Trovara Farm · Abeokuta

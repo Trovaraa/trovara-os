@@ -32,6 +32,9 @@ type Order = {
   status: string
   paymentStatus?: string
   totalAmount: number
+  checkoutTotalKobo?: number | null
+  deliveryAreaLabel?: string | null
+  deliveryFeeKobo?: number
   currency: string
   lotId?: string
   lotCode?: string
@@ -329,12 +332,15 @@ function closeCustomer() {
               <span v-if="order.cancelledBy"> · {{ order.cancelledBy }}</span>
             </p>
             <p class="text-lg font-mono text-farm-gold mt-2">
-              <template v-if="order.totalAmount > 0">
-                {{ formatAmount(order.totalAmount, order.currency) }}
+              <template v-if="order.checkoutTotalKobo != null || order.totalAmount > 0">
+                {{ formatAmount(order.checkoutTotalKobo == null ? order.totalAmount : order.checkoutTotalKobo / 100, order.currency) }}
               </template>
               <template v-else>
                 {{ t('sales.priceOnRequest') }}
               </template>
+            </p>
+            <p v-if="order.deliveryAreaLabel && order.deliveryFeeKobo != null" class="mt-1 text-xs text-slate-400">
+              {{ order.deliveryAreaLabel }} · {{ t('sales.deliveryFee') }} {{ formatAmount(order.deliveryFeeKobo / 100, order.currency) }}
             </p>
 
             <ul v-if="order.items && order.items.length" class="mt-2 space-y-0.5">

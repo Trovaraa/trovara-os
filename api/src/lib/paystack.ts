@@ -137,6 +137,10 @@ export async function initializeTransaction(params: {
   })
 
   if (!result.ok) return result
+  if (typeof result.data?.authorization_url !== 'string' ||
+      typeof result.data.access_code !== 'string' || typeof result.data.reference !== 'string') {
+    return { ok: false, error: 'Invalid Paystack initialization response' }
+  }
   return {
     ok: true,
     data: {
@@ -149,7 +153,7 @@ export async function initializeTransaction(params: {
 
 export async function verifyTransaction(
   reference: string,
-): Promise<{ ok: true; data: PaystackVerifyResult } | { ok: false; error: string }> {
+): Promise<{ ok: true; data: PaystackVerifyResult } | { ok: false; error: string; status?: number }> {
   const result = await paystackFetch<{
     status: string
     reference: string
@@ -161,6 +165,10 @@ export async function verifyTransaction(
   }>(`/transaction/verify/${encodeURIComponent(reference)}`)
 
   if (!result.ok) return result
+  if (typeof result.data?.status !== 'string' || typeof result.data.reference !== 'string' ||
+      !Number.isSafeInteger(result.data.amount) || typeof result.data.currency !== 'string') {
+    return { ok: false, error: 'Invalid Paystack verification response' }
+  }
   return {
     ok: true,
     data: {

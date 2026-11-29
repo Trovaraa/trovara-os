@@ -192,6 +192,7 @@ export async function createPaymentAttemptForOrder(params: {
 
   const order = await findOrderById(params.farmId, params.orderId)
   if (!order) return { error: 'Order not found' }
+  if (order.deliveryAreaId) return { error: 'Resume the existing Shop checkout payment' }
 
   const amountKobo = await sumOrderItemsKobo(params.orderId)
   if (amountKobo <= 0) {
@@ -327,7 +328,7 @@ export async function applySuccessfulPayment(params: {
     const order = farmId && orderId ? await findOrderById(farmId, orderId) : null
     const expectedAmount = order ? await sumOrderItemsKobo(orderId) : 0
     if (
-      !order ||
+      !order || order.deliveryAreaId ||
       !webhookPaymentMatchesOrder({
         metadataFarmId: farmId,
         metadataOrderId: orderId,
@@ -373,7 +374,7 @@ export async function applySuccessfulPayment(params: {
     if (currency !== (attempt.currency || 'NGN').toUpperCase()) {
       return { ok: false as const, error: 'Currency mismatch' }
     }
-    if (Math.round(params.amountKobo) !== attempt.amountKobo) {
+    if (params.amountKobo !== attempt.amountKobo) {
       return { ok: false as const, error: 'Amount mismatch' }
     }
 
@@ -382,6 +383,7 @@ export async function applySuccessfulPayment(params: {
       .from(orders)
       .where(and(eq(orders.id, attempt.orderId), eq(orders.farmId, attempt.farmId)))
       .limit(1)
+      .for('update')
     if (!order) return { ok: false as const, error: 'Order not found' }
 
     const now = new Date()
@@ -410,14 +412,18 @@ export async function applySuccessfulPayment(params: {
         .where(eq(paymentAttempts.id, attempt.id))
     }
 
-    await tx
-      .update(orders)
-      .set({
-        paymentStatus: 'paid',
-        ...(order.status === 'pending' ? { status: 'confirmed' as const } : {}),
-        updatedAt: now,
-      })
-      .where(and(eq(orders.id, attempt.orderId), eq(orders.farmId, attempt.farmId)))
+    if (!order.deliveryAreaId || !alreadyApplied) {
+      const lateCancelledPayment = Boolean(order.deliveryAreaId && order.status === 'cancelled')
+      await tx
+        .update(orders)
+        .set({
+          paymentStatus: lateCancelledPayment ? 'refund_pending' : 'paid',
+          ...(lateCancelledPayment ? { refundRequestedAt: now } : {}),
+          ...(order.status === 'pending' ? { status: 'confirmed' as const } : {}),
+          updatedAt: now,
+        })
+        .where(and(eq(orders.id, attempt.orderId), eq(orders.farmId, attempt.farmId)))
+    }
 
     // Number allocation and document creation are part of the same commit.
     // The farm lock prevents count-based invoice/receipt sequences colliding.
@@ -461,6 +467,7 @@ export async function applySuccessfulPayment(params: {
               lineTotalKobo: i.lineTotalKobo,
             })),
             amountKobo: attempt.amountKobo,
+            ...(order.deliveryAreaId && { deliveryFeeKobo: order.deliveryFeeKobo }),
             currency: attempt.currency,
             paidAt: paidAt.toISOString(),
           },
@@ -614,9 +621,9 @@ export async function requestCustomerCancel(params: {
 
   const now = new Date()
   const paid =
-    order.paymentStatus === 'paid' ||
-    order.paymentStatus === 'refund_pending' ||
-    order.paymentStatus === 'partially_refunded'
+    result.order.paymentStatus === 'paid' ||
+    result.order.paymentStatus === 'refund_pending' ||
+    result.order.paymentStatus === 'partially_refunded'
 
   const paymentUpdates: {
     cancelledAt: Date

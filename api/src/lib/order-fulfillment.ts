@@ -1,4 +1,4 @@
-import { and, desc, eq, isNotNull, isNull } from 'drizzle-orm'
+import { and, desc, eq, isNotNull, isNull, sql } from 'drizzle-orm'
 import { db } from '../db/index.js'
 import { customerContacts, orderItems, orders, users } from '../db/schema.js'
 import type { PreferredLocale, UserRole } from '../db/schema.js'
@@ -234,7 +234,18 @@ export async function transitionOrder(params: {
 
   const [order] = await db
     .update(orders)
-    .set(updates)
+    .set({
+      ...updates,
+      ...(existing.deliveryAreaId && params.toStatus === 'cancelled' && {
+        cancelledAt: new Date(),
+        // Read the payment status from the row being updated. A webhook may
+        // have settled the checkout after the cancellation screen loaded.
+        paymentStatus: sql`case when ${orders.paymentStatus} in ('paid', 'partially_refunded')
+          then 'refund_pending'::payment_status else ${orders.paymentStatus} end`,
+        refundRequestedAt: sql`case when ${orders.paymentStatus} in ('paid', 'partially_refunded')
+          then now() else ${orders.refundRequestedAt} end`,
+      }),
+    })
     .where(eq(orders.id, params.orderId))
     .returning()
 

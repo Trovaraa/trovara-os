@@ -1944,6 +1944,9 @@ export const orders = pgTable(
       onDelete: 'set null',
     }),
     deliveryDate: date('delivery_date'),
+    deliveryAreaId: text('delivery_area_id'),
+    deliveryAreaLabel: text('delivery_area_label'),
+    deliveryFeeKobo: integer('delivery_fee_kobo').default(0).notNull(),
     dispatchedAt: timestamp('dispatched_at', { withTimezone: true }),
     deliveredAt: timestamp('delivered_at', { withTimezone: true }),
     deliveryPhotoUrl: text('delivery_photo_url'),
@@ -1964,6 +1967,7 @@ export const orders = pgTable(
   (t) => [
     index('orders_farm_entity_idx').on(t.farmId, t.entityCode),
     check('orders_entity_code_check', sql`${t.entityCode} in ('001', '002')`),
+    check('orders_delivery_fee_nonnegative', sql`${t.deliveryFeeKobo} >= 0`),
   ],
 )
 
@@ -2028,6 +2032,22 @@ export const customerAccountSessions = pgTable('customer_account_sessions', {
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 })
+
+// A committed checkout can be reopened by its owner even after its quote expires.
+export const shopCheckoutAcceptances = pgTable(
+  'shop_checkout_acceptances',
+  {
+    orderId: uuid('order_id').primaryKey().references(() => orders.id, { onDelete: 'cascade' }),
+    farmId: uuid('farm_id').references(() => farms.id).notNull(),
+    accountId: uuid('account_id').references(() => customerAccounts.id).notNull(),
+    idempotencyKey: uuid('idempotency_key').notNull(),
+    requestHash: text('request_hash').notNull(),
+    recurrenceSaved: boolean('recurrence_saved').notNull(),
+  },
+  (t) => [
+    uniqueIndex('shop_checkout_acceptances_scope_uq').on(t.farmId, t.accountId, t.idempotencyKey),
+  ],
+)
 
 // The customer's unfinished website basket. It belongs to the account rather
 // than a browser or chat channel so a linked WhatsApp/Telegram contact can read
@@ -2274,6 +2294,7 @@ export const paymentAttempts = pgTable(
     provider: text('provider').default('paystack').notNull(),
     providerReference: text('provider_reference').notNull().unique(),
     accessCode: text('access_code'),
+    shopInitializationLeaseUntil: timestamp('shop_initialization_lease_until', { withTimezone: true }),
     amountKobo: integer('amount_kobo').notNull(),
     currency: text('currency').default('NGN').notNull(),
     // initializing | initiated | initialization_unknown | success | failed | abandoned

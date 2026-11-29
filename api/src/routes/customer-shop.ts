@@ -40,7 +40,15 @@ import {
   shopDeliveryWindowOn,
   SHOP_DELIVERY_TIME_ZONE,
 } from '../lib/shop-delivery-windows.js'
-import { generateCsrfToken, setCsrfCookie } from '../lib/csrf.js'
+import {
+  publicShopCheckoutPilot,
+  quoteShopCheckout,
+  readShopCheckoutPilot,
+  shopCheckoutSelectionSchema,
+  shopProductsForBasket,
+} from '../lib/shop-checkout-quote.js'
+import { createShopCheckout, resumeShopCheckout } from '../lib/shop-checkout.js'
+import { generateCsrfToken, setCsrfCookie, SHOP_CSRF_COOKIE } from '../lib/csrf.js'
 import { publicLotPageUrl, shopResetPasswordUrl, shopVerifyEmailUrl } from '../lib/public-app-url.js'
 import {
   claimCreditInvitation,
@@ -106,6 +114,9 @@ const orderSchema = z.object({
   deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   recurrenceFrequency: z.enum(['weekly', 'fortnightly', 'monthly']).optional(),
   recurringOrderId: z.string().uuid().optional(),
+  deliveryAreaId: shopCheckoutSelectionSchema.shape.deliveryAreaId.optional(),
+  quoteVersion: z.string().min(1).max(512).optional(),
+  idempotencyKey: z.string().uuid().optional(),
 })
 
 const draftBasketSchema = z.object({
@@ -113,52 +124,10 @@ const draftBasketSchema = z.object({
   familyBasketActive: z.boolean().default(false),
 })
 
-async function shopProductsForBasket(farmId: string, items: BasketItem[], familyBasketActive: boolean) {
-  const requestedProducts = inArray(products.id, items.map(({ productId }) => productId))
-  const rows = await db
-    .select({
-      id: products.id,
-      name: products.name,
-      unit: products.unit,
-      priceKobo: products.priceKobo,
-      currency: products.currency,
-      provenance: products.provenance,
-      active: products.active,
-      familyBasketQuantity: products.familyBasketQuantity,
-    })
-    .from(products)
-    .where(and(
-      eq(products.farmId, farmId),
-      familyBasketActive
-        ? or(requestedProducts, gt(products.familyBasketQuantity, 0))
-        : and(requestedProducts, eq(products.active, true)),
-    ))
-
-  if (familyBasketActive) {
-    const standard = rows.filter((product) => product.familyBasketQuantity > 0)
-    if (!standard.length || standard.some((product) => !product.active)) {
-      return { issue: {
-        code: 'family_basket_unavailable',
-        error: 'The Family Basket is temporarily unavailable. You can still shop for individual products.',
-      } }
-    }
-
-    const quantities = new Map(items.map(({ productId, quantity }) => [productId, quantity]))
-    if (standard.some((product) => (quantities.get(product.id) ?? 0) < product.familyBasketQuantity)) {
-      return { issue: {
-        code: 'family_basket_changed',
-        error: 'Review the Family Basket and include all standard quantities before continuing.',
-      } }
-    }
-  }
-
-  const requestedIds = new Set(items.map(({ productId }) => productId))
-  const catalog = rows.filter((product) => product.active && requestedIds.has(product.id))
-  if (catalog.length !== items.length) {
-    return { issue: { code: 'product_unavailable', error: 'One or more products are unavailable.' } }
-  }
-  return { catalog }
-}
+const checkoutQuoteSchema = shopCheckoutSelectionSchema.extend({
+  items: basketItemsSchema.min(1).refine(hasDistinctProducts, 'A product can appear only once in a basket.'),
+  familyBasketActive: z.boolean().default(false),
+})
 
 const forgotPasswordSchema = z.object({
   email: z.string().trim().email().max(254),
@@ -239,8 +208,11 @@ function emailSendFailed(c: { json: (body: unknown, status?: number) => Response
 
 
 customerShopRoutes.get('/session', async (c) => {
-  const csrfToken = generateCsrfToken()
-  setCsrfCookie(c, csrfToken)
+  const existingToken = getCookie(c, SHOP_CSRF_COOKIE)
+  const csrfToken = existingToken && /^[A-Za-z0-9_-]{43}$/.test(existingToken)
+    ? existingToken : generateCsrfToken()
+  if (csrfToken !== existingToken) setCsrfCookie(c, csrfToken)
+  c.header('Cache-Control', 'no-store')
   const account = await currentCustomer(c)
   return c.json({ csrfToken, account })
 })
@@ -346,8 +318,30 @@ customerShopRoutes.get('/catalog', async (c) => {
     familyBasketAvailable: familyBasketProducts.length > 0 && familyBasketProducts.every((product) => product.active),
     deliverySlots,
     deliveryTimeZone: SHOP_DELIVERY_TIME_ZONE,
+    checkoutPilot: publicShopCheckoutPilot(farm.id),
   })
 })
+
+customerShopRoutes.post(
+  '/checkout/quote',
+  async (c, next) => {
+    if (!(await currentCustomer(c))) return c.json({ error: 'Sign in required.' }, 401)
+    await next()
+  },
+  zValidator('json', checkoutQuoteSchema),
+  async (c) => {
+    const account = await currentCustomer(c)
+    if (!account) return c.json({ error: 'Sign in required.' }, 401)
+    const result = await quoteShopCheckout({
+      ...c.req.valid('json'),
+      accountId: account.id,
+      farmId: account.farmId,
+    })
+    c.header('Cache-Control', 'no-store')
+    if (result.issue) return c.json(result.issue, result.status)
+    return c.json({ quote: result.quote })
+  },
+)
 
 customerShopRoutes.post('/register', zValidator('json', registerSchema), async (c) => {
   const farm = await resolveCustomerFarm()
@@ -858,6 +852,8 @@ customerShopRoutes.get('/orders', async (c) => {
       status: orders.status,
       paymentStatus: orders.paymentStatus,
       totalAmount: orders.totalAmount,
+      deliveryAreaLabel: orders.deliveryAreaLabel,
+      deliveryFeeKobo: orders.deliveryFeeKobo,
       currency: orders.currency,
       source: orders.source,
       createdAt: orders.createdAt,
@@ -886,6 +882,7 @@ customerShopRoutes.get('/orders', async (c) => {
           productName: orderItems.productName,
           quantity: orderItems.quantity,
           unit: orderItems.unit,
+          lineTotalKobo: orderItems.lineTotalKobo,
           provenance: products.provenance,
         })
         .from(orderItems)
@@ -894,17 +891,40 @@ customerShopRoutes.get('/orders', async (c) => {
     : []
 
   return c.json({
-    orders: rows.map((row) => ({
-      ...row,
-      reference: orderReference(row.id),
-      items: items.filter((item) => item.orderId === row.id),
-      traceabilityUrl:
-        row.publicToken && row.farmSlug
-          ? publicLotPageUrl(row.farmSlug, row.publicToken)
-          : null,
-    })),
+    orders: rows.map((row) => {
+      const lines = items.filter((item) => item.orderId === row.id)
+      return {
+        ...row,
+        reference: orderReference(row.id),
+        checkoutTotalKobo: row.deliveryAreaLabel == null
+          ? null
+          : lines.reduce((total, item) => total + (item.lineTotalKobo ?? 0), row.deliveryFeeKobo),
+        items: lines,
+        traceabilityUrl: row.publicToken && row.farmSlug ? publicLotPageUrl(row.farmSlug, row.publicToken) : null,
+      }
+    }),
   })
 })
+
+customerShopRoutes.post(
+  '/orders/resume',
+  async (c, next) => {
+    if (!(await currentCustomer(c))) return c.json({ error: 'Sign in required.' }, 401)
+    await next()
+  },
+  zValidator('json', z.union([
+    z.strictObject({ idempotencyKey: z.string().uuid() }),
+    z.strictObject({ orderId: z.string().uuid() }),
+  ])),
+  async (c) => {
+    const account = await currentCustomer(c)
+    if (!account) return c.json({ error: 'Sign in required.' }, 401)
+    c.header('Cache-Control', 'no-store')
+    const result = await resumeShopCheckout(account, c.req.valid('json'))
+    if (!result) return c.json({ code: 'checkout_not_found', error: 'This checkout has no saved order yet.' }, 404)
+    return c.json(result)
+  },
+)
 
 customerShopRoutes.post(
   '/orders',
@@ -935,6 +955,28 @@ customerShopRoutes.post(
     }
 
     const body = c.req.valid('json')
+    if (body.quoteVersion || body.idempotencyKey || body.deliveryAreaId) {
+      c.header('Cache-Control', 'no-store')
+      const selection = shopCheckoutSelectionSchema.safeParse(body)
+      if (!selection.success || !body.quoteVersion || !body.idempotencyKey) {
+        return c.json({ code: 'checkout_quote_required', error: 'Review your online checkout quote before placing an order.' }, 409)
+      }
+      const placed = await createShopCheckout(account, {
+        ...body,
+        ...selection.data,
+        quoteVersion: body.quoteVersion,
+        idempotencyKey: body.idempotencyKey,
+      })
+      if ('issue' in placed) return c.json(placed.issue, placed.status)
+      return c.json(placed.result, placed.status)
+    }
+    const pilot = readShopCheckoutPilot(account.farmId)
+    if (pilot.status === 'unavailable') {
+      return c.json({ code: 'checkout_unavailable', error: 'Online checkout is unavailable right now.' }, 503)
+    }
+    if (pilot.status === 'ready') {
+      return c.json({ code: 'checkout_quote_required', error: 'Review your online checkout quote before placing an order.' }, 409)
+    }
     const activeSlots = await db
       .select()
       .from(shopDeliverySlots)

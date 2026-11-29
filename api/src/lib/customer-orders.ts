@@ -498,15 +498,65 @@ async function createOrderFromCart(params: {
 
   const reference = orderReference(order.id)
 
+  await publishCustomerOrder({
+    order,
+    channel: params.channel,
+    contactId: params.contactId,
+    address,
+    catalog: params.catalog,
+    items,
+    totalKobo,
+  })
+
+  const allPriced = items.length > 0 && items.every((i) => i.unitPriceKobo > 0) && totalKobo > 0
+  if (isPaystackConfigured() && allPriced) {
+    const pay = await createPaymentAttemptForOrder({
+      farmId: params.farmId,
+      orderId: order.id,
+      phone: params.draft.phone?.trim() || undefined,
+    })
+    if (!('error' in pay)) {
+      return {
+        reference,
+        orderId: order.id,
+        payment: { authorizationUrl: pay.authorizationUrl, amountKobo: totalKobo },
+      }
+    }
+    console.error('Paystack payment link failed:', pay.error)
+  }
+
+  return { reference, orderId: order.id }
+}
+
+export async function publishCustomerOrder(params: {
+  order: Pick<typeof orders.$inferSelect, 'id' | 'farmId' | 'customerName' | 'customerPhone'>
+  channel: CustomerContactChannel
+  contactId: string
+  address?: string
+  catalog: CatalogItem[]
+  items: Array<{
+    productId?: string
+    productName: string
+    unit: string
+    quantity: number
+    unitPriceKobo: number
+    lineTotalKobo: number
+  }>
+  totalKobo: number
+  deliveryFeeKobo?: number
+}): Promise<void> {
+  const { order, channel, contactId, address, catalog, items, totalKobo } = params
+  const reference = orderReference(order.id)
+  const customerName = order.customerName
   let lotCode: string | undefined
   let lotPublicToken: string | undefined
   try {
     const traceableItems = items.filter((item) => {
-      const catalogItem = params.catalog.find((product) => product.id === item.productId)
+      const catalogItem = catalog.find((product) => product.id === item.productId)
       return catalogItem?.provenance !== 'trovara_sourced'
     })
     const lot = traceableItems.length ? await createHarvestLotForOrder({
-      farmId: params.farmId,
+      farmId: order.farmId,
       orderId: order.id,
       lines: traceableItems.map((i) => ({
         productId: i.productId,
@@ -522,29 +572,29 @@ async function createOrderFromCart(params: {
   }
 
   await recordFarmEvent({
-    farmId: params.farmId,
+    farmId: order.farmId,
     entityType: 'order',
     entityId: order.id,
     eventType: 'other',
-    source: params.channel,
+    source: channel,
     afterValue: {
-      text: `New ${params.channel} order ${reference} from ${customerName}`,
+      text: `New ${channel} order ${reference} from ${customerName}`,
       reference,
       status: 'pending',
       lotCode,
     },
-    metadata: { source: params.channel, itemCount: items.length, totalKobo, lotCode },
+    metadata: { source: channel, itemCount: items.length, totalKobo, lotCode },
   })
 
   await logAudit({
-    farmId: params.farmId,
+    farmId: order.farmId,
     action: 'create',
     entityType: 'order',
     entityId: order.id,
     metadata: {
-      channel: params.channel,
+      channel: channel,
       reference,
-      contactId: params.contactId,
+      contactId,
       itemCount: items.length,
       totalKobo,
       lotCode,
@@ -569,15 +619,17 @@ async function createOrderFromCart(params: {
         ? `Total: ${formatNaira(totalKobo)}${hasUnpriced ? ' (+ items priced on request)' : ''}`
         : 'Total: price on request'
     await notifyStaffNewOrder({
-      farmId: params.farmId,
+      farmId: order.farmId,
       orderId: order.id,
       reference,
-      channel: params.channel,
+      channel,
       customerName,
-      phone: params.draft.phone?.trim() || 'n/a',
+      phone: order.customerPhone || 'n/a',
       address: address || 'n/a',
       lotCode,
-      itemLines,
+      itemLines: params.deliveryFeeKobo
+        ? itemLines + `\n• Delivery: ${formatNaira(params.deliveryFeeKobo)}`
+        : itemLines,
       totalLine,
     })
   } catch (err) {
@@ -596,7 +648,7 @@ async function createOrderFromCart(params: {
       .from(customerContacts)
       .innerJoin(customerAccounts, eq(customerContacts.customerAccountId, customerAccounts.id))
       .innerJoin(farms, eq(customerContacts.farmId, farms.id))
-      .where(eq(customerContacts.id, params.contactId))
+      .where(eq(customerContacts.id, contactId))
       .limit(1)
     if (recipient) {
       const accountUrl = shopAccountUrl()
@@ -621,25 +673,6 @@ async function createOrderFromCart(params: {
   } catch (err) {
     console.error('Customer order email lookup failed:', err instanceof Error ? err.message : err)
   }
-
-  const allPriced = items.length > 0 && items.every((i) => i.unitPriceKobo > 0) && totalKobo > 0
-  if (isPaystackConfigured() && allPriced) {
-    const pay = await createPaymentAttemptForOrder({
-      farmId: params.farmId,
-      orderId: order.id,
-      phone: params.draft.phone?.trim() || undefined,
-    })
-    if (!('error' in pay)) {
-      return {
-        reference,
-        orderId: order.id,
-        payment: { authorizationUrl: pay.authorizationUrl, amountKobo: totalKobo },
-      }
-    }
-    console.error('Paystack payment link failed:', pay.error)
-  }
-
-  return { reference, orderId: order.id }
 }
 
 async function trackOrders(farmId: string, contactId: string): Promise<string> {
