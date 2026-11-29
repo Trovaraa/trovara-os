@@ -26,6 +26,7 @@ afterEach(() => {
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
   vi.clearAllMocks()
+  vi.restoreAllMocks()
 })
 
 async function fixture() {
@@ -203,33 +204,45 @@ it('reopens the same unpaid order after competing browser keys or local storage 
   expect(initializeCount).toBe(1)
 })
 
-it('retries initialization with the original reference only after Paystack verifies it is missing', async () => {
+it.each([
+  { status: 404, code: undefined },
+  { status: 400, code: 'transaction_not_found' },
+])('retries the original reference only after Paystack verifies it is missing ($status $code)', async (missing) => {
   const { farmId, accounts: [account], requests: [request] } = await fixture()
   const references: string[] = []
-  let verificationStatus: number | undefined
+  let verification: { status: number; code?: string } | undefined
+  const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {})
   vi.stubGlobal('fetch', vi.fn(async (_input, options) => {
     if (options?.method === 'POST') {
       const { reference } = JSON.parse(options.body as string)
       references.push(reference)
-      if (references.length === 1) throw new Error('Simulated initialization timeout')
+      if (references.length === 1) return Response.json({
+        status: false,
+        code: 'validation_error',
+        message: 'Invalid callback URL https://sensitive.example.invalid/token for private@example.invalid',
+      }, { status: 400 })
       return Response.json({ status: true, data: {
         reference, access_code: 'fixture-recovered-code',
         authorization_url: 'https://checkout.paystack.com/fixture-recovered-code',
       } })
     }
-    if (verificationStatus === undefined) throw new Error('Simulated verification timeout')
-    return Response.json({ status: false }, { status: verificationStatus })
+    if (!verification) throw new Error('Simulated verification timeout')
+    return Response.json({ status: false, code: verification.code }, { status: verification.status })
   }))
 
   expect(await createShopCheckout(account!, request!)).toMatchObject({ result: { paymentState: 'pending' } })
+  expect(warnings.mock.calls).toEqual([[
+    'Shop checkout Paystack initialization failed', { status: 400, reason: 'callback_rejected' },
+  ]])
   const [order] = await db.select().from(orders).where(eq(orders.farmId, farmId))
-  for (const errorStatus of [undefined, 401, 400, 503]) {
-    verificationStatus = errorStatus
+  for (const failure of [undefined, { status: 401, code: 'transaction_not_found' },
+    { status: 400 }, { status: 400, code: 'validation_error' }, { status: 503 }]) {
+    verification = failure
     await expireInitializationLease(order!.id)
     expect(await resumeShopCheckout(account!, { orderId: order!.id })).toMatchObject({ paymentState: 'pending' })
     expect(references).toHaveLength(1)
   }
-  verificationStatus = 404
+  verification = missing
   await expireInitializationLease(order!.id)
   expect(await resumeShopCheckout(account!, { orderId: order!.id })).toMatchObject({
     orderId: order!.id, paymentState: 'ready', payment: { amountKobo: 2625 },

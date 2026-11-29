@@ -20,6 +20,13 @@ export type PaystackVerifyResult = {
   raw: unknown
 }
 
+export type PaystackFailure = {
+  ok: false
+  error: string
+  status?: number
+  code?: string
+}
+
 export type PaystackRefundResult = {
   id?: number | string
   status: string
@@ -66,7 +73,7 @@ export function safePaystackCheckoutUrl(authorizationUrl: string, accessCode: st
 async function paystackFetch<T>(
   path: string,
   init?: RequestInit,
-): Promise<{ ok: true; data: T } | { ok: false; error: string; status?: number }> {
+): Promise<{ ok: true; data: T; status: number } | PaystackFailure> {
   const key = secretKey()
   if (!key) return { ok: false, error: 'Paystack is not configured' }
 
@@ -88,17 +95,19 @@ async function paystackFetch<T>(
     const body = (await res.json().catch(() => null)) as {
       status?: boolean
       message?: string
+      code?: string
       data?: T
     } | null
 
-    if (!res.ok || !body?.status) {
+    if (!res.ok || body?.status !== true) {
       return {
         ok: false,
-        error: body?.message || `Paystack request failed (${res.status})`,
+        error: typeof body?.message === 'string' && body.message || `Paystack request failed (${res.status})`,
         status: res.status,
+        ...(typeof body?.code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(body.code) && { code: body.code }),
       }
     }
-    return { ok: true, data: body.data as T }
+    return { ok: true, data: body.data as T, status: res.status }
   } catch (err) {
     return {
       ok: false,
@@ -113,7 +122,7 @@ export async function initializeTransaction(params: {
   reference: string
   callbackUrl?: string
   metadata?: Record<string, unknown>
-}): Promise<{ ok: true; data: PaystackInitializeResult } | { ok: false; error: string }> {
+}): Promise<{ ok: true; data: PaystackInitializeResult } | PaystackFailure> {
   if (!Number.isFinite(params.amountKobo) || params.amountKobo <= 0) {
     return { ok: false, error: 'Amount must be a positive integer in kobo' }
   }
@@ -139,7 +148,7 @@ export async function initializeTransaction(params: {
   if (!result.ok) return result
   if (typeof result.data?.authorization_url !== 'string' ||
       typeof result.data.access_code !== 'string' || typeof result.data.reference !== 'string') {
-    return { ok: false, error: 'Invalid Paystack initialization response' }
+    return { ok: false, error: 'Invalid Paystack initialization response', status: result.status, code: 'invalid_response' }
   }
   return {
     ok: true,
@@ -153,7 +162,7 @@ export async function initializeTransaction(params: {
 
 export async function verifyTransaction(
   reference: string,
-): Promise<{ ok: true; data: PaystackVerifyResult } | { ok: false; error: string; status?: number }> {
+): Promise<{ ok: true; data: PaystackVerifyResult } | PaystackFailure> {
   const result = await paystackFetch<{
     status: string
     reference: string

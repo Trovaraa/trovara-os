@@ -9,6 +9,7 @@ import {
   isPaystackConfigured,
   PAYSTACK_REQUEST_TIMEOUT_MS,
   verifyTransaction,
+  type PaystackFailure,
 } from './paystack.js'
 import { publicShopBaseUrl } from './public-app-url.js'
 
@@ -21,6 +22,18 @@ export type ShopCheckoutPayment =
   | { state: 'pending' | 'paid' | 'cancelled' }
 
 const INITIALIZATION_LEASE_MS = PAYSTACK_REQUEST_TIMEOUT_MS * 3
+
+function initializationFailureReason(failure: PaystackFailure): string {
+  if (failure.status === 401 || failure.status === 403) return 'authentication_rejected'
+  if (failure.status === 429) return 'rate_limited'
+  if (failure.status == null) return 'request_failed'
+  if (failure.code === 'invalid_response') return 'invalid_response'
+  const details = `${failure.code ?? ''} ${failure.error.slice(0, 512)}`.toLowerCase()
+  if (details.includes('callback')) return 'callback_rejected'
+  if (details.includes('email')) return 'email_rejected'
+  if (details.includes('duplicate') && details.includes('reference')) return 'duplicate_reference'
+  return 'provider_rejected'
+}
 
 export function shopCheckoutPaymentReference(orderId: string): string {
   return `TRV-SHOP-${orderId.toUpperCase()}`
@@ -115,7 +128,9 @@ export async function resumeShopCheckoutPayment(
       await db.update(paymentAttempts).set({ shopInitializationLeaseUntil: null }).where(lease)
       return currentPayment(order, true)
     }
-    if (attempt.status === 'initiated' || verified.status !== 404) {
+    const referenceMissing = verified.status === 404 ||
+      (verified.status === 400 && verified.code === 'transaction_not_found')
+    if (attempt.status === 'initiated' || !referenceMissing) {
       // Timeout, authentication failure and other verification errors do not
       // establish that the provider reference is absent.
       return currentPayment(order, false)
@@ -146,6 +161,10 @@ export async function resumeShopCheckoutPayment(
   })
   if (!initialized.ok || initialized.data.reference !== claim.providerReference ||
       !/^[A-Za-z0-9_-]{1,100}$/.test(initialized.data.accessCode)) {
+    console.warn('Shop checkout Paystack initialization failed', {
+      status: initialized.ok ? null : initialized.status ?? null,
+      reason: initialized.ok ? 'invalid_provider_checkout' : initializationFailureReason(initialized),
+    })
     await db.update(paymentAttempts).set({
       status: 'initialization_unknown',
       updatedAt: new Date(),

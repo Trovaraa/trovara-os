@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { initializeTransaction, isAllowedPaystackCheckoutUrl, safePaystackCheckoutUrl, verifyWebhookSignature } from './paystack.js'
+import { initializeTransaction, isAllowedPaystackCheckoutUrl, safePaystackCheckoutUrl, verifyTransaction, verifyWebhookSignature } from './paystack.js'
 
 const ORIGINAL_SECRET = process.env.PAYSTACK_SECRET_KEY
 
@@ -86,5 +86,20 @@ describe('verifyWebhookSignature', () => {
     const rawBody = '{}'
     const signature = createHmac('sha512', 'anything').update(rawBody, 'utf8').digest('hex')
     expect(verifyWebhookSignature(rawBody, signature)).toBe(false)
+  })
+})
+
+it('preserves the Paystack missing-transaction machine code and HTTP status', async () => {
+  process.env.PAYSTACK_SECRET_KEY = 'sk_test_missing_reference'
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    status: false,
+    code: 'transaction_not_found',
+    message: 'Transaction reference not found.',
+  }, { status: 400 })))
+  expect(await verifyTransaction('TRV-SHOP-FIXTURE')).toEqual({
+    ok: false,
+    status: 400,
+    code: 'transaction_not_found',
+    error: 'Transaction reference not found.',
   })
 })
