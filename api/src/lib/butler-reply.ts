@@ -99,7 +99,7 @@ type ButlerReplyTarget =
   | { channel: 'whatsapp'; to: string }
 
 export async function deliverButlerReply(params: {
-  user: SessionUser
+  user: SessionUser & { telegramHistoryScope?: string }
   target: ButlerReplyTarget
   text: string
   inboundWasVoice: boolean
@@ -122,6 +122,7 @@ export async function deliverButlerReply(params: {
       text,
       role: 'assistant',
       direction: 'outbound',
+      ...(target.channel === 'telegram' ? { telegramHistoryScope: user.telegramHistoryScope } : {}),
     })
   } catch {
     return
