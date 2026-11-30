@@ -137,7 +137,7 @@ npm run db:migrate -w api
 
 ## Quoted Shop checkout pilot
 
-Set up the pilot in an isolated environment with a Paystack test key and a Shop build that uses the same OS API. Apply the OS migrations first. Configure approved delivery areas in **Products → Shop delivery areas**. Each area defines a delivery fee and an order limit for each dated delivery window. Use the same area ID when changing its label, fee or limit. Disable an area to stop new orders there.
+Set up the pilot in an isolated environment with a Paystack test key and a Shop build that uses the same OS API. Apply the OS migrations first. Configure approved delivery areas in **Products → Shop delivery areas**. Enter the state and location, such as Lagos and Ikeja, plus the delivery fee and order limit for each dated delivery window. Shop displays the configured fee as an estimate until checkout confirms the total. Area IDs stay stable when these details change. Disable an area to stop new orders there.
 
 To enable quoted checkout for one farm, set `SHOP_CHECKOUT_PILOT_FARM_ID` and a private random `SHOP_CHECKOUT_PILOT_SECRET` of at least 32 bytes. Creating an area in OS does not enable the pilot. Leave both farm selectors unset to retain the existing website checkout. Existing `SHOP_CHECKOUT_PILOT_AREAS_JSON` continues to enable its farm and supply fallback areas. OS changes override the matching ID, including disabled areas. If both selectors are set, they must name the same farm.
 

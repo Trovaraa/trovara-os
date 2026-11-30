@@ -11,7 +11,10 @@ vi.mock('@/components/AppLayout.vue', () => ({ default: { template: '<main><slot
 
 const areasPath = '/api/products/delivery-areas'
 const slotsPath = '/api/products/delivery-slots'
-const area = { id: 'synthetic-north', label: 'Synthetic North', deliveryFeeKobo: 75_025, slotCapacity: 8, active: true }
+const area = {
+  id: 'synthetic-north', label: 'Synthetic North', state: null, location: null,
+  deliveryFeeKobo: 75_025, slotCapacity: 8, active: true,
+}
 const slot = {
   id: '00000000-0000-4000-8000-000000000001', label: 'Saturday morning',
   dayOfWeek: 6, startTime: '09:00', endTime: '13:00', cutoffHours: 24, active: true, sortOrder: 1,
@@ -70,7 +73,10 @@ beforeEach(() => {
     if (path === areasPath && !options?.method) return { deliveryAreas: [area] }
     if (path === slotsPath && !options?.method) return { deliverySlots: [slot] }
     const body = JSON.parse(String(options?.body))
-    if (path.startsWith(areasPath)) return { deliveryArea: { ...area, ...body } }
+    if (path.startsWith(areasPath)) {
+      const label = body.state && body.location ? `${body.location}, ${body.state}` : area.label
+      return { deliveryArea: { ...area, ...body, label } }
+    }
     if (path.startsWith(slotsPath)) return { deliverySlot: { ...slot, ...body } }
     throw new Error(`Unexpected fixture request: ${path}`)
   })
@@ -84,26 +90,29 @@ afterEach(() => {
 describe('Products delivery settings', () => {
   it('creates a delivery area using exact kobo and keeps decimal errors in the editor', async () => {
     const { section } = await openSection('products-delivery-areas-section')
-    expect(section.text()).toContain('₦750.25')
+    expect(section.text()).toContain('Estimated delivery fee ₦750.25')
     await button(section, 'Add delivery area').trigger('click')
     const editor = dialog()
     expect(editor.attributes('aria-modal')).toBe('true')
-    await field(editor, 'Area name').setValue('Synthetic South')
-    await field(editor, 'Area code').setValue('synthetic-south')
-    await field(editor, 'Delivery fee').setValue('901.015')
+    expect(editor.text()).not.toContain('Area code')
+    await field(editor, 'State').setValue(' Lagos ')
+    await field(editor, 'Location').setValue(' Ikeja ')
+    await field(editor, 'Estimated delivery fee').setValue('901.015')
     await field(editor, 'Orders per delivery window').setValue('7')
     await submit(editor)
     await vi.waitFor(() => expect(dialog().get('[role="alert"]').text()).toContain('at most two decimal places'))
     expect(api.mock.calls.filter(([, options]) => options?.method)).toHaveLength(0)
-    await field(editor, 'Delivery fee').setValue('901.01')
+    await field(editor, 'Estimated delivery fee').setValue('901.01')
     await submit(editor)
-    expect(api).toHaveBeenCalledWith(areasPath, {
-      method: 'POST',
-      body: JSON.stringify({ id: 'synthetic-south', label: 'Synthetic South', deliveryFeeKobo: 90_101, slotCapacity: 7, active: true }),
+    const create = api.mock.calls.find(([path, options]) => path === areasPath && options?.method === 'POST')
+    expect(JSON.parse(create?.[1]?.body)).toEqual({
+      id: expect.stringMatching(/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/),
+      state: 'Lagos', location: 'Ikeja',
+      deliveryFeeKobo: 90_101, slotCapacity: 7, active: true,
     })
     expect(page().find('[role="dialog"]').exists()).toBe(false)
-    expect(section.text()).toContain('Synthetic South')
-    expect(section.text()).toContain('₦901.01')
+    expect(section.text()).toContain('Ikeja, Lagos')
+    expect(section.text()).toContain('Estimated delivery fee ₦901.01')
   })
 
   it('updates an area without changing its identifier, including fees of zero and deactivation', async () => {
@@ -111,16 +120,38 @@ describe('Products delivery settings', () => {
     await section.get('button[aria-label="Edit Synthetic North"]').trigger('click')
     const editor = dialog()
     expect(editor.get('h2').text()).toBe('Edit delivery area')
-    expect(editor.find('input[aria-describedby="shop-delivery-area-code-hint"]').exists()).toBe(false)
-    expect((field(editor, 'Delivery fee').element as HTMLInputElement).value).toBe('750.25')
-    await field(editor, 'Delivery fee').setValue('0')
+    expect((field(editor, 'State').element as HTMLInputElement).value).toBe('')
+    expect((field(editor, 'Location').element as HTMLInputElement).value).toBe('')
+    expect((field(editor, 'Estimated delivery fee').element as HTMLInputElement).value).toBe('750.25')
+    await field(editor, 'Estimated delivery fee').setValue('0')
     await editor.get('input[type="checkbox"]').setValue(false)
     await submit(editor)
     expect(api).toHaveBeenCalledWith(`${areasPath}/${area.id}`, {
       method: 'PATCH',
-      body: JSON.stringify({ label: area.label, deliveryFeeKobo: 0, slotCapacity: 8, active: false }),
+      body: JSON.stringify({ deliveryFeeKobo: 0, slotCapacity: 8, active: false }),
     })
     expect(section.text()).toContain('Synthetic North (inactive)')
+  })
+
+  it('requires state and location together when updating an existing delivery area', async () => {
+    const { section } = await openSection('products-delivery-areas-section')
+    await section.get('button[aria-label="Edit Synthetic North"]').trigger('click')
+    const editor = dialog()
+    await field(editor, 'State').setValue('Lagos')
+    await submit(editor)
+    expect(dialog().get('[role="alert"]').text()).toContain('Enter both a state and a location')
+    expect(api.mock.calls.filter(([, options]) => options?.method)).toHaveLength(0)
+
+    await field(editor, 'Location').setValue('Ikeja')
+    await submit(editor)
+    expect(api).toHaveBeenCalledWith(`${areasPath}/${area.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ state: 'Lagos', location: 'Ikeja', deliveryFeeKobo: 75_025, slotCapacity: 8, active: true }),
+    })
+    await section.get('button[aria-label="Edit Ikeja, Lagos"]').trigger('click')
+    const saved = dialog()
+    expect((field(saved, 'State').element as HTMLInputElement).value).toBe('Lagos')
+    expect((field(saved, 'Location').element as HTMLInputElement).value).toBe('Ikeja')
   })
 
   it('edits a weekday window in a drawer and retains the requested values if bookings prevent an update', async () => {

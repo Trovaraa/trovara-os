@@ -1928,6 +1928,8 @@ export const shopDeliveryAreas = pgTable(
     farmId: uuid('farm_id').references(() => farms.id, { onDelete: 'cascade' }).notNull(),
     id: text('id').notNull(),
     label: text('label').notNull(),
+    state: text('state'),
+    location: text('location'),
     deliveryFeeKobo: integer('delivery_fee_kobo').notNull(),
     slotCapacity: integer('slot_capacity').notNull(),
     active: boolean('active').default(true).notNull(),
@@ -1937,6 +1939,13 @@ export const shopDeliveryAreas = pgTable(
     primaryKey({ columns: [t.farmId, t.id] }),
     check('shop_delivery_areas_id_check', sql`${t.id} ~ '^[a-z0-9][a-z0-9-]{0,63}$'`),
     check('shop_delivery_areas_label_check', sql`char_length(trim(${t.label})) between 1 and 100`),
+    check('shop_delivery_areas_geography_check', sql`
+      (${t.state} is null and ${t.location} is null)
+      or (${t.state} is not null and ${t.location} is not null
+        and char_length(trim(${t.state})) between 1 and 49
+        and char_length(trim(${t.location})) between 1 and 49
+        and ${t.label} = ${t.location} || ', ' || ${t.state})
+    `),
     check('shop_delivery_areas_fee_check', sql`${t.deliveryFeeKobo} >= 0`),
     check('shop_delivery_areas_capacity_check', sql`${t.slotCapacity} > 0`),
   ],

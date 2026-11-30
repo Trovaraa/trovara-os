@@ -19,6 +19,8 @@ type DeliverySlot = {
 type DeliveryArea = {
   id: string
   label: string
+  state: string | null
+  location: string | null
   deliveryFeeKobo: number
   slotCapacity: number
   active: boolean
@@ -31,9 +33,12 @@ type WindowEditor = Omit<DeliverySlot, 'id' | 'cutoffHours' | 'sortOrder'> & {
   sortOrder: number | ''
 }
 
-type AreaEditor = Omit<DeliveryArea, 'deliveryFeeKobo' | 'slotCapacity'> & {
+type AreaEditor = Pick<DeliveryArea, 'id' | 'label' | 'active'> & {
   kind: 'area'
   isNew: boolean
+  requiresGeography: boolean
+  state: string
+  location: string
   feeNaira: string
   slotCapacity: number | ''
 }
@@ -42,7 +47,7 @@ const { t } = useI18n()
 const areasPath = '/api/products/delivery-areas'
 const windowsPath = '/api/products/delivery-slots'
 const maxInteger = 2_147_483_647
-const areaCodePattern = /^[a-z0-9][a-z0-9-]{0,63}$/
+const geographyMaxLength = 49
 const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/
 const fieldClass = 'mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white'
 const buttonClass = 'rounded-lg bg-slate-800 px-3 py-2 text-sm font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-40'
@@ -113,8 +118,11 @@ function editArea(area?: DeliveryArea) {
   editor.value = {
     kind: 'area',
     isNew: !area,
-    id: area?.id ?? '',
+    requiresGeography: !area || Boolean(area.state || area.location),
+    id: area?.id ?? crypto.randomUUID(),
     label: area?.label ?? '',
+    state: area?.state ?? '',
+    location: area?.location ?? '',
     feeNaira: area ? (area.deliveryFeeKobo / 100).toFixed(2) : '',
     slotCapacity: area?.slotCapacity ?? '',
     active: area?.active ?? true,
@@ -163,17 +171,24 @@ function upsert<T extends { id: string }>(rows: T[], saved: T) {
 }
 
 async function saveArea(form: AreaEditor) {
-  const id = form.id.trim()
-  const label = form.label.trim()
+  const state = form.state.trim()
+  const location = form.location.trim()
   const fee = parseFee(form.feeNaira)
-  if (!areaCodePattern.test(id)) throw new Error(t('products.deliveryAreaCodeHint'))
-  if (!label || label.length > 100) throw new Error(t('products.deliveryAreaNameInvalid'))
+  const geographyRequired = form.requiresGeography || Boolean(state || location)
+  if (geographyRequired && (
+    !state || !location || state.length > geographyMaxLength || location.length > geographyMaxLength
+  )) throw new Error(t('products.deliveryGeographyInvalid'))
   if (fee === null) throw new Error(t('products.deliveryFeeInvalid'))
   if (!validInteger(form.slotCapacity, 1)) throw new Error(t('products.deliveryCapacityInvalid'))
-  const body = { label, deliveryFeeKobo: fee, slotCapacity: form.slotCapacity, active: form.active }
-  const { deliveryArea } = await api<{ deliveryArea: DeliveryArea }>(form.isNew ? areasPath : `${areasPath}/${encodeURIComponent(id)}`, {
+  const body = {
+    ...(geographyRequired ? { state, location } : {}),
+    deliveryFeeKobo: fee,
+    slotCapacity: form.slotCapacity,
+    active: form.active,
+  }
+  const { deliveryArea } = await api<{ deliveryArea: DeliveryArea }>(form.isNew ? areasPath : `${areasPath}/${encodeURIComponent(form.id)}`, {
     method: form.isNew ? 'POST' : 'PATCH',
-    body: JSON.stringify(form.isNew ? { id, ...body } : body),
+    body: JSON.stringify(form.isNew ? { id: form.id, ...body } : body),
   })
   areas.value = upsert(areas.value, deliveryArea)
   areaStatus.value = t('products.deliveryAreaSaved')
@@ -287,7 +302,7 @@ async function saveEditor() {
             <span v-if="!area.active" class="text-xs text-slate-400">{{ t('products.inactive') }}</span>
           </p>
           <p class="mt-1 text-xs text-slate-400">
-            {{ currency.format(area.deliveryFeeKobo / 100) }} · {{ t('products.deliveryCapacitySummary', { count: area.slotCapacity }) }}
+            {{ t('products.deliveryFeeEstimate', { fee: currency.format(area.deliveryFeeKobo / 100) }) }} · {{ t('products.deliveryCapacitySummary', { count: area.slotCapacity }) }}
           </p>
         </div>
         <button type="button" :class="buttonClass" :aria-label="t('products.editDeliverySetting', { name: area.label })" @click="editArea(area)">{{ t('products.editDeliveryAction') }}</button>
@@ -302,16 +317,16 @@ async function saveEditor() {
         <h2 id="shop-delivery-editor-title" class="text-xl font-black">{{ editorTitle }}</h2>
         <button type="button" :class="buttonClass" :disabled="saving" @click="closeEditor">{{ t('common.close') }}</button>
       </header>
+      <p v-if="editor.kind === 'area' && !editor.isNew && !editor.requiresGeography" class="mt-2 break-words text-sm text-slate-400">{{ editor.label }}</p>
       <fieldset :disabled="saving" class="mt-5 grid gap-4 sm:grid-cols-2">
-        <label class="block sm:col-span-2">
-          <span class="text-sm font-semibold">{{ t(editor.kind === 'area' ? 'products.deliveryAreaName' : 'products.deliveryLabel') }}</span>
-          <input v-model="editor.label" required autofocus :minlength="editor.kind === 'window' ? 2 : 1" maxlength="100" :class="fieldClass" />
-        </label>
         <template v-if="editor.kind === 'area'">
-          <label v-if="editor.isNew" class="block sm:col-span-2">
-            <span class="text-sm font-semibold">{{ t('products.deliveryAreaCode') }}</span>
-            <input v-model.trim="editor.id" required pattern="[a-z0-9][a-z0-9\-]{0,63}" maxlength="64" aria-describedby="shop-delivery-area-code-hint" :class="fieldClass" />
-            <span id="shop-delivery-area-code-hint" class="mt-1 block text-xs text-slate-400">{{ t('products.deliveryAreaCodeHint') }}</span>
+          <label class="block">
+            <span class="text-sm font-semibold">{{ t('products.deliveryState') }}</span>
+            <input v-model="editor.state" :required="editor.requiresGeography" autofocus placeholder="Lagos" :maxlength="geographyMaxLength" :class="fieldClass" />
+          </label>
+          <label class="block">
+            <span class="text-sm font-semibold">{{ t('products.deliveryLocation') }}</span>
+            <input v-model="editor.location" :required="editor.requiresGeography" placeholder="Ikeja" :maxlength="geographyMaxLength" :class="fieldClass" />
           </label>
           <label class="block">
             <span class="text-sm font-semibold">{{ t('products.deliveryFee') }}</span>
@@ -323,6 +338,10 @@ async function saveEditor() {
           </label>
         </template>
         <template v-else>
+          <label class="block sm:col-span-2">
+            <span class="text-sm font-semibold">{{ t('products.deliveryLabel') }}</span>
+            <input v-model="editor.label" required autofocus minlength="2" maxlength="100" :class="fieldClass" />
+          </label>
           <label class="block">
             <span class="text-sm font-semibold">{{ t('products.deliveryDay') }}</span>
             <select v-model="editor.dayOfWeek" :class="fieldClass">

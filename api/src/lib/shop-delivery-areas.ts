@@ -12,15 +12,27 @@ const areaFields = z.object({
   deliveryFeeKobo: z.number().int().min(0).max(2_147_483_647),
   slotCapacity: z.number().int().positive().max(2_147_483_647),
 })
-export const createShopDeliveryAreaSchema = areaFields.extend({
+const locationPart = z.string().trim().min(1).max(49)
+const geographyFields = { state: locationPart, location: locationPart }
+const createAreaFields = areaFields.extend({
   id: shopDeliveryAreaIdSchema,
   active: z.boolean().default(true),
-}).strict()
-export const updateShopDeliveryAreaSchema = areaFields.extend({ active: z.boolean() })
+})
+
+export const createShopDeliveryAreaSchema = z.union([
+  createAreaFields.extend({ ...geographyFields, label: areaFields.shape.label.optional() })
+    .strict()
+    .transform((area) => ({ ...area, label: `${area.location}, ${area.state}` })),
+  createAreaFields.strict().transform((area) => ({ ...area, state: null, location: null })),
+])
+export const updateShopDeliveryAreaSchema = areaFields.extend({ ...geographyFields, active: z.boolean() })
   .partial().strict()
   .refine((fields) => Object.keys(fields).length > 0)
+  .refine(({ state, location }) => (state === undefined) === (location === undefined), {
+    message: 'Provide both the state and location.',
+  })
 
-type Area = z.infer<typeof createShopDeliveryAreaSchema>
+type Area = Omit<typeof shopDeliveryAreas.$inferSelect, 'farmId' | 'updatedAt'>
 type AreaPatch = z.infer<typeof updateShopDeliveryAreaSchema>
 const legacyAreaSchema = areaFields.extend({ id: shopDeliveryAreaIdSchema })
 const legacyConfigSchema = z.object({
@@ -54,6 +66,8 @@ export function shopDeliveryPilotScope(farmId: string): 'enabled' | 'disabled' |
 const deliveryAreaSelect = {
   id: shopDeliveryAreas.id,
   label: shopDeliveryAreas.label,
+  state: shopDeliveryAreas.state,
+  location: shopDeliveryAreas.location,
   deliveryFeeKobo: shopDeliveryAreas.deliveryFeeKobo,
   slotCapacity: shopDeliveryAreas.slotCapacity,
   active: shopDeliveryAreas.active,
@@ -62,7 +76,9 @@ const deliveryAreaSelect = {
 export async function listShopDeliveryAreas(farmId: string, reader: AreaReader = db): Promise<Area[]> {
   const legacy = readLegacyConfig()
   const configured = legacy?.farmId === farmId.toLowerCase() ? legacy.areas : []
-  const areas = new Map<string, Area>(configured.map((area) => [area.id, { ...area, active: true }]))
+  const areas = new Map<string, Area>(configured.map((area) => [
+    area.id, { ...area, state: null, location: null, active: true },
+  ]))
   const saved = await reader.select(deliveryAreaSelect)
     .from(shopDeliveryAreas)
     .where(eq(shopDeliveryAreas.farmId, farmId))
@@ -95,11 +111,16 @@ export async function updateShopDeliveryArea(farmId: string, id: string, patch: 
     const existing = (await listShopDeliveryAreas(farmId, tx)).find((area) => area.id === id)
     if (!existing) return null
     const { id: areaId, ...settings } = { ...existing, ...patch }
+    const updated = {
+      ...settings,
+      label: settings.state && settings.location ? `${settings.location}, ${settings.state}` : settings.label,
+      updatedAt: new Date(),
+    }
     const [saved] = await tx.insert(shopDeliveryAreas)
-      .values({ ...settings, id: areaId, farmId, updatedAt: new Date() })
+      .values({ ...updated, id: areaId, farmId })
       .onConflictDoUpdate({
         target: [shopDeliveryAreas.farmId, shopDeliveryAreas.id],
-        set: { ...patch, updatedAt: new Date() },
+        set: updated,
       })
       .returning(deliveryAreaSelect)
     return saved ?? null

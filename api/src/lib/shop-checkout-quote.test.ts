@@ -5,6 +5,7 @@ import {
   shopCheckoutQuoteMatches,
   signShopCheckoutQuote,
 } from './shop-checkout-quote.js'
+import { createShopDeliveryAreaSchema, updateShopDeliveryAreaSchema } from './shop-delivery-areas.js'
 
 vi.mock('../db/index.js', () => ({
   db: { select: () => ({ from: () => ({ where: () => ({ orderBy: async () => [] }) }) }) },
@@ -17,7 +18,7 @@ const area = { id: 'central', label: 'Central', deliveryFeeKobo: 25_000, slotCap
 afterEach(() => vi.unstubAllEnvs())
 
 describe('Shop checkout pilot configuration', () => {
-  it('requires explicit setup and never exposes fee policy or signing keys in the catalogue', async () => {
+  it('requires explicit setup and exposes only the public area and fee estimate', async () => {
     vi.stubEnv('SHOP_CHECKOUT_PILOT_AREAS_JSON', undefined)
     vi.stubEnv('SHOP_CHECKOUT_PILOT_FARM_ID', undefined)
     expect(await publicShopCheckoutPilot(farmId)).toEqual({ enabled: false, areas: [] })
@@ -29,7 +30,12 @@ describe('Shop checkout pilot configuration', () => {
 
     vi.stubEnv('SHOP_CHECKOUT_PILOT_SECRET', secret)
     vi.stubEnv('PAYSTACK_SECRET_KEY', 'sk_test_config_only')
-    expect(await publicShopCheckoutPilot(farmId)).toEqual({ enabled: true, areas: [{ id: 'central', label: 'Central' }] })
+    expect(await publicShopCheckoutPilot(farmId)).toEqual({
+      enabled: true,
+      areas: [{
+        id: 'central', label: 'Central', state: null, location: null, estimatedDeliveryFeeKobo: 25_000,
+      }],
+    })
     expect(await publicShopCheckoutPilot('00000000-0000-4000-8000-000000000999')).toEqual({ enabled: false, areas: [] })
   })
 
@@ -50,6 +56,25 @@ describe('Shop checkout pilot configuration', () => {
     expect(readShopCheckoutPilot(anotherFarm).status).toBe('disabled')
     vi.stubEnv('SHOP_CHECKOUT_PILOT_AREAS_JSON', JSON.stringify({ farmId: anotherFarm, areas: [area] }))
     expect(readShopCheckoutPilot(farmId).status).toBe('unavailable')
+  })
+})
+
+describe('Delivery area configuration', () => {
+  it('keeps legacy labels and derives a canonical label for a structured area', () => {
+    expect(createShopDeliveryAreaSchema.parse(area)).toEqual({
+      ...area, state: null, location: null, active: true,
+    })
+    expect(createShopDeliveryAreaSchema.parse({ ...area, state: ' Lagos ', location: ' Ikeja ' })).toEqual({
+      ...area, label: 'Ikeja, Lagos', state: 'Lagos', location: 'Ikeja', active: true,
+    })
+  })
+
+  it('requires both geography fields together and validates their bounds', () => {
+    expect(createShopDeliveryAreaSchema.safeParse({ ...area, state: 'Lagos' }).success).toBe(false)
+    expect(createShopDeliveryAreaSchema.safeParse({ ...area, state: 'Lagos', location: 'x'.repeat(50) }).success).toBe(false)
+    expect(updateShopDeliveryAreaSchema.safeParse({ location: 'Ikeja' }).success).toBe(false)
+    expect(updateShopDeliveryAreaSchema.safeParse({ state: ' ', location: 'Ikeja' }).success).toBe(false)
+    expect(updateShopDeliveryAreaSchema.safeParse({ label: 'Updated legacy label' }).success).toBe(true)
   })
 })
 

@@ -51,7 +51,9 @@ export async function publicShopCheckoutPilot(farmId: string) {
   const areas = pilot.status === 'ready' ? await listShopDeliveryAreas(farmId) : []
   return {
     enabled: pilot.status !== 'disabled',
-    areas: areas.flatMap(({ id, label, active }) => active ? [{ id, label }] : []),
+    areas: areas.flatMap(({ id, label, state, location, deliveryFeeKobo, active }) =>
+      active ? [{ id, label, state, location, estimatedDeliveryFeeKobo: deliveryFeeKobo }] : [],
+    ),
   }
 }
 

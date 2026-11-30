@@ -150,37 +150,60 @@ it('manages farm-scoped delivery areas and revalidates stored policy at checkout
   expect(await (await request('PATCH', owner, 'old-port', { active: false })).json()).toEqual({
     deliveryArea: {
       id: 'old-port', label: 'Old port', deliveryFeeKobo: 7_000, slotCapacity: 5, active: false,
+      state: null, location: null,
     },
   })
+  const legacyPublicAreas = [
+    { id: 'central', label: 'Central', state: null, location: null, estimatedDeliveryFeeKobo: 15_500 },
+    { id: 'west', label: 'West', state: null, location: null, estimatedDeliveryFeeKobo: 18_000 },
+  ]
   expect(await publicShopCheckoutPilot(farmId)).toEqual({
-    enabled: true, areas: [{ id: 'central', label: 'Central' }, { id: 'west', label: 'West' }],
+    enabled: true, areas: legacyPublicAreas,
   })
 
-  const area = { id: 'north', label: 'North', deliveryFeeKobo: 21_000, slotCapacity: 2 }
+  const area = { id: 'north', state: 'Lagos', location: 'Ikeja', deliveryFeeKobo: 21_000, slotCapacity: 2 }
+  const publicArea = {
+    id: area.id, state: area.state, location: area.location, label: 'Ikeja, Lagos',
+    estimatedDeliveryFeeKobo: area.deliveryFeeKobo,
+  }
   expect((await request('POST', worker, '', area)).status).toBe(403)
-  const created = await request('POST', owner, '', area)
+  expect((await request('POST', owner, '', { ...area, location: undefined })).status).toBe(400)
+  const created = await request('POST', owner, '', { ...area, location: ' Ikeja ' })
   expect(created.status).toBe(201)
-  expect(await created.json()).toEqual({ deliveryArea: { ...area, active: true } })
+  expect(await created.json()).toEqual({ deliveryArea: { ...area, label: 'Ikeja, Lagos', active: true } })
+  expect((await request('PATCH', owner, 'north', { location: 'Maryland' })).status).toBe(400)
+  expect((await request('PATCH', otherOwner, 'north', {
+    state: 'Lagos', location: 'Maryland', deliveryFeeKobo: 25_000,
+  })).status).toBe(404)
+  expect(await (await request('PATCH', owner, 'north', { label: 'Old client label' })).json()).toMatchObject({
+    deliveryArea: { label: 'Ikeja, Lagos', state: 'Lagos', location: 'Ikeja' },
+  })
   expect(await publicShopCheckoutPilot(farmId)).toEqual({
-    enabled: true,
-    areas: [{ id: 'central', label: 'Central' }, { id: 'west', label: 'West' }, { id: 'north', label: 'North' }],
+    enabled: true, areas: [...legacyPublicAreas, publicArea],
   })
 
   vi.stubEnv('SHOP_CHECKOUT_PILOT_AREAS_JSON', '')
   expect(await publicShopCheckoutPilot(farmId)).toEqual({ enabled: false, areas: [] })
   vi.stubEnv('SHOP_CHECKOUT_PILOT_FARM_ID', farmId)
-  expect(await publicShopCheckoutPilot(farmId)).toEqual({
-    enabled: true, areas: [{ id: 'north', label: 'North' }],
-  })
+  expect(await publicShopCheckoutPilot(farmId)).toEqual({ enabled: true, areas: [publicArea] })
   const input = { ...quoteInput, deliveryAreaId: 'north' }
   const initial = await quoteShopCheckout(input, db, { now })
   if (!('quote' in initial) || !initial.quote) throw new Error('The stored delivery area was not available')
-  expect(initial.quote.deliveryFeeKobo).toBe(area.deliveryFeeKobo)
+  expect(initial.quote).toMatchObject({ deliveryAreaLabel: 'Ikeja, Lagos', deliveryFeeKobo: area.deliveryFeeKobo })
 
-  expect((await request('PATCH', owner, 'north', { label: 'North district', deliveryFeeKobo: 25_000 })).status).toBe(200)
+  const updated = await request('PATCH', owner, 'north', {
+    state: 'Lagos', location: 'Maryland', deliveryFeeKobo: 25_000,
+  })
+  expect(updated.status).toBe(200)
+  expect(await updated.json()).toMatchObject({
+    deliveryArea: { id: 'north', state: 'Lagos', location: 'Maryland', label: 'Maryland, Lagos' },
+  })
+  expect(await publicShopCheckoutPilot(farmId)).toEqual({
+    enabled: true, areas: [{ ...publicArea, location: 'Maryland', label: 'Maryland, Lagos', estimatedDeliveryFeeKobo: 25_000 }],
+  })
   const version = initial.quote.version
   expect(await db.transaction((tx) => quoteShopCheckout(input, tx, { now, version }))).toMatchObject({
-    status: 409, issue: { code: 'checkout_quote_changed', quote: { deliveryAreaLabel: 'North district', deliveryFeeKobo: 25_000 } },
+    status: 409, issue: { code: 'checkout_quote_changed', quote: { deliveryAreaLabel: 'Maryland, Lagos', deliveryFeeKobo: 25_000 } },
   })
   expect((await request('PATCH', owner, 'north', { active: false })).status).toBe(200)
   expect(await quoteShopCheckout(input, db, { now })).toMatchObject({
