@@ -1838,6 +1838,8 @@ export default {
     },
     trace: {
       updateLot: 'Ṣàtúnṣe ìdìpọ̀',
+      purchasedItems: 'Àwọn ọjà tí a rà',
+      packingDetails: 'Àlàyé ìdìpọ̀',
       title: 'Ìtọpasẹ̀',
       subtitle: 'Àwọn ìpín ìkórè àti ẹ̀wọ̀n àyẹ̀wò. Àwọn ìpín tí a jẹ́rìí nìkan ni yóò farahàn lórí àwọn ọ̀nà rírà ti gbogbo ènìyàn.',
       exporting: 'Ń kó jáde…',

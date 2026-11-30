@@ -1840,6 +1840,8 @@ export default {
     },
     trace: {
       updateLot: 'Update lot',
+      purchasedItems: 'Wetin customer buy',
+      packingDetails: 'How dem pack am',
       title: 'Traceability',
       subtitle: 'Harvest lots and audit chain. Na only verified lots dey show for public buyer links.',
       exporting: 'Dey export…',

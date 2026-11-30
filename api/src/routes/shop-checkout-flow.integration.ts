@@ -15,6 +15,7 @@ import { customerShopRoutes } from './customer-shop.js'
 import { paystackRoutes } from './paystack.js'
 import { productRoutes } from './products.js'
 import { salesRoutes } from './sales.js'
+import { traceabilityRoutes } from './traceability.js'
 
 const fixtureSecret = 'local-checkout-fixture-no-network'
 const providerEventId = randomInt(10_000_000_000, 100_000_000_000)
@@ -33,6 +34,7 @@ const app = new Hono()
   .route('/api/paystack', paystackRoutes)
   .route('/api/products', productRoutes)
   .route('/api/sales', salesRoutes)
+  .route('/api/traceability', traceabilityRoutes)
 
 type Transaction = { reference: string; amount: number; currency: string; status: string }
 const transactions = new Map<string, Transaction>()
@@ -253,6 +255,29 @@ it('verifies an account, restores its basket, confirms a quote, and reconciles o
   const invoice = await request(`/api/sales/${order!.id}/invoice`, { cookies: staffCookies })
   expect(invoice.status).toBe(200)
   expect(await invoice.text()).toContain('Delivery fee ₦325.37')
+
+  // Traceability uses the original purchase lines even after a catalogue change.
+  await db.update(products).set({ name: 'Renamed after purchase' }).where(eq(products.id, plantainId))
+  const traceability = await request('/api/traceability', { cookies: staffCookies })
+  expect(traceability.status).toBe(200)
+  expect(traceability.headers.get('Cache-Control')).toBe('private, no-store')
+  const { lots } = await traceability.json()
+  const lot = lots.find((entry: { orderId: string | null }) => entry.orderId === order!.id)
+  expect(lot).toMatchObject({
+    orderReference: accepted.reference,
+    orderItems: [
+      { name: 'Plantain', quantity: 2, unit: 'kg' },
+      { name: 'Tomato', quantity: 1, unit: 'kg' },
+    ],
+  })
+  const label = await request(`/api/traceability/${lot.id}/label.html`, { cookies: staffCookies })
+  expect(label.status).toBe(200)
+  expect(label.headers.get('Cache-Control')).toBe('private, no-store')
+  const labelHtml = await label.text()
+  expect(labelHtml).toContain('Plantain')
+  expect(labelHtml).toContain('Tomato')
+  expect(labelHtml).not.toContain('+1 more')
+  expect((await request(`/api/traceability/${lot.id}/label.html`)).status).toBe(401)
 
   const slotPath = `/api/products/delivery-slots/${slotId}`
   const changeSlot = (path: string, body: unknown) => request(path, { method: 'PATCH', cookies: staffCookies, body })

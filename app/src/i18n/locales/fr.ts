@@ -1914,6 +1914,8 @@ export default {
     },
     trace: {
       updateLot: 'Modifier le lot',
+      purchasedItems: 'Articles achetés',
+      packingDetails: 'Détails du conditionnement',
       title: 'Traçabilité',
       subtitle:
         'Lots de récolte et chaîne d’audit. Seuls les lots vérifiés apparaissent sur les liens publics destinés aux acheteurs.',

@@ -1939,6 +1939,8 @@ export default {
     },
     trace: {
       updateLot: 'Update lot',
+      purchasedItems: 'Purchased items',
+      packingDetails: 'Packing details',
       title: 'Traceability',
       subtitle: 'Harvest lots and audit chain. Only verified lots appear on public buyer links.',
       exporting: 'Exporting…',

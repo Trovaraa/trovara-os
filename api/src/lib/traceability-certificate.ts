@@ -172,6 +172,12 @@ export function renderTraceabilityCertificateHtml(
 </html>`
 }
 
+export type TraceabilityOrderItem = {
+  name: string
+  quantity: number
+  unit: string
+}
+
 export type BoxLabelFields = {
   lotCode: string
   productName: string
@@ -181,6 +187,7 @@ export type BoxLabelFields = {
   /** Redacted or omitted — outer box label stays light on PII */
   preparedForPublic?: string | null
   orderReference?: string | null
+  orderItems?: readonly TraceabilityOrderItem[]
 }
 
 /** Compact print sticker for a delivery box (QR + lot code + scan hint). */
@@ -191,6 +198,37 @@ export function renderBoxLabelHtml(
   const unit = lot.unit === 'crates' ? 'crates' : 'kg'
   const prepared = lot.preparedForPublic?.trim()
   const order = lot.orderReference?.trim()
+  const items = lot.orderItems ?? []
+  const overview = `<div class="overview">
+    <div class="qr">${opts.qrSvg}</div>
+    <div class="meta">
+      <div class="brand">Trovara</div>
+      <div class="hint">${escapeHtml(BOX_LABEL_SCAN_HINT)}</div>
+      <div class="code">${escapeHtml(lot.lotCode)}</div>
+      ${items.length ? '' : `<div class="line">${escapeHtml(lot.productName)} · ${lot.quantityKg} ${unit}</div>`}
+      <div class="line">${escapeHtml(lot.farmName)}</div>
+      ${order ? `<div class="line">${escapeHtml(order)}</div>` : ''}
+      ${prepared ? `<div class="line">For ${escapeHtml(prepared)}</div>` : ''}
+    </div>
+  </div>`
+  const label = items.length
+    ? `<table class="label contents" aria-label="Order contents">
+    <colgroup><col /><col class="quantity-column" /></colgroup>
+    <thead>
+      <tr><td colspan="2">${overview}</td></tr>
+      <tr>
+        <th scope="col">Order contents</th>
+        <th scope="col" class="quantity">Quantity</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${items.map((item) => `<tr>
+        <td>${escapeHtml(item.name)}</td>
+        <td class="quantity">${item.quantity} ${escapeHtml(item.unit)}</td>
+      </tr>`).join('\n')}
+    </tbody>
+  </table>`
+    : `<div class="label standalone">${overview}</div>`
   const autoPrint = opts.autoPrint
     ? `<script>window.addEventListener('load',function(){setTimeout(function(){window.print()},250)})</script>`
     : ''
@@ -205,44 +243,44 @@ export function renderBoxLabelHtml(
     @page { size: 100mm 70mm; margin: 4mm; }
     body {
       font-family: Arial, sans-serif; color: #111827; margin: 0;
-      display: flex; justify-content: center; padding: 12px;
+      display: flex; flex-direction: column; align-items: center; padding: 12px;
     }
     .label {
-      width: 92mm; min-height: 58mm; border: 2px solid #166534; border-radius: 6px;
-      padding: 8px 10px; display: flex; gap: 10px; align-items: center; box-sizing: border-box;
+      width: 92mm; max-width: 100%; border: 2px solid #166534; border-radius: 6px;
+      box-sizing: border-box;
     }
-    .qr { width: 38mm; height: 38mm; flex-shrink: 0; }
+    .overview { padding: 8px 10px; display: flex; gap: 10px; align-items: center; }
+    .standalone .overview { min-height: 57mm; box-sizing: border-box; }
+    .qr { width: min(38mm, 42vw); aspect-ratio: 1; flex-shrink: 0; }
     .qr svg { width: 100%; height: 100%; display: block; }
-    .meta { flex: 1; min-width: 0; }
+    .meta { flex: 1; min-width: 0; overflow-wrap: anywhere; }
     .brand { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #166534; }
     .hint { font-size: 12px; font-weight: 700; margin-top: 2px; }
     .code { font-family: ui-monospace, monospace; font-size: 15px; font-weight: 800; margin-top: 6px; word-break: break-all; }
     .line { font-size: 11px; color: #374151; margin-top: 3px; }
-    .actions { position: fixed; bottom: 16px; left: 0; right: 0; text-align: center; }
+    .contents { border-spacing: 0; table-layout: fixed; font-size: 11px; line-height: 1.35; }
+    .contents td, .contents th { padding: 2px 10px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+    .contents th { border-bottom: 1px solid #d1d5db; }
+    .contents thead td { padding: 0; }
+    .quantity-column { width: 28%; }
+    .contents .quantity { text-align: right; }
+    .contents tbody tr:last-child td { padding-bottom: 6px; }
+    .actions { margin-top: 16px; text-align: center; }
     .actions button {
       background: #166534; color: #fff; border: 0; padding: 10px 16px;
       border-radius: 8px; font-size: 14px; cursor: pointer;
     }
     @media print {
-      body { padding: 0; }
+      body { display: block; padding: 0; }
       .actions { display: none; }
       .label { border-radius: 0; }
+      .contents thead { display: table-header-group; break-inside: avoid; }
+      .contents tr { break-inside: avoid; }
     }
   </style>
 </head>
 <body>
-  <div class="label">
-    <div class="qr">${opts.qrSvg}</div>
-    <div class="meta">
-      <div class="brand">Trovara</div>
-      <div class="hint">${escapeHtml(BOX_LABEL_SCAN_HINT)}</div>
-      <div class="code">${escapeHtml(lot.lotCode)}</div>
-      <div class="line">${escapeHtml(lot.productName)} · ${lot.quantityKg} ${unit}</div>
-      <div class="line">${escapeHtml(lot.farmName)}</div>
-      ${order ? `<div class="line">${escapeHtml(order)}</div>` : ''}
-      ${prepared ? `<div class="line">For ${escapeHtml(prepared)}</div>` : ''}
-    </div>
-  </div>
+  ${label}
   <div class="actions">
     <button type="button" onclick="window.print()">Print label</button>
   </div>

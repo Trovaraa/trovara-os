@@ -1,3 +1,9 @@
+export type TraceabilityOrderItem = {
+  name: string
+  quantity: number
+  unit: string
+}
+
 export type TraceabilityLot = {
   id: string
   farmSlug: string
@@ -22,6 +28,7 @@ export type TraceabilityLot = {
   orderId?: string | null
   orderReference?: string | null
   orderSource?: string | null
+  orderItems?: TraceabilityOrderItem[]
 }
 
 export type TraceabilityPlotOption = {

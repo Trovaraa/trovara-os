@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
+import TraceabilityOrderItems from '@/components/traceability/TraceabilityOrderItems.vue'
 import type { TraceabilityLot } from '@/components/traceability/types'
 import { resolveApiUrl } from '@/lib/api'
 
@@ -44,10 +45,12 @@ function plotLabel(lot: TraceabilityLot) {
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="min-w-0">
           <p class="font-mono text-sm font-bold text-farm-gold break-all">{{ lot.lotCode }}</p>
-          <h3 class="mt-1 text-base font-bold text-white leading-snug">{{ lot.productName }}</h3>
+          <h3 v-if="!lot.orderItems?.length" class="mt-1 text-base font-bold text-white leading-snug">{{ lot.productName }}</h3>
           <p class="mt-1 text-sm text-slate-400">
-            <span class="font-mono text-slate-300">{{ qtyLabel(lot) }}</span>
-            <span class="text-slate-600"> · </span>
+            <template v-if="!lot.orderItems?.length">
+              <span class="font-mono text-slate-300">{{ qtyLabel(lot) }}</span>
+              <span class="text-slate-600"> · </span>
+            </template>
             {{ plotLabel(lot) }}
             <span class="text-slate-600"> · </span>
             {{ new Date(lot.harvestedAt).toLocaleDateString() }}
@@ -72,6 +75,11 @@ function plotLabel(lot: TraceabilityLot) {
             {{ t('trace.by') }} {{ lot.reportedByName }}
           </p>
         </div>
+      </div>
+
+      <div v-if="lot.orderItems?.length" class="mt-3 rounded-xl border border-slate-800 bg-slate-800/50 px-3 py-2.5">
+        <h3 class="text-sm font-semibold text-white">{{ t('trace.purchasedItems') }}</h3>
+        <TraceabilityOrderItems :items="lot.orderItems" class="mt-1" />
       </div>
 
       <!-- Notes + public link -->
