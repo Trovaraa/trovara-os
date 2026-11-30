@@ -1,13 +1,13 @@
 import { getTableName } from 'drizzle-orm'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const grants = vi.hoisted(() => ({ role: ['inventory.read', 'finance.read'], teams: ['knowledge.write'], overrides: [{ permissionKey: 'finance.read', effect: 'deny' }, { permissionKey: 'knowledge.read', effect: 'allow' }] }))
-beforeEach(() => { grants.role = ['inventory.read', 'finance.read']; grants.teams = ['knowledge.write']; grants.overrides = [{ permissionKey: 'finance.read', effect: 'deny' }, { permissionKey: 'knowledge.read', effect: 'allow' }] })
+const grants = vi.hoisted(() => ({ roleUnavailable: false, role: ['inventory.read', 'finance.read'], teams: ['knowledge.write'], overrides: [{ permissionKey: 'finance.read', effect: 'deny' }, { permissionKey: 'knowledge.read', effect: 'allow' }] }))
+beforeEach(() => { grants.roleUnavailable = false; grants.role = ['inventory.read', 'finance.read']; grants.teams = ['knowledge.write']; grants.overrides = [{ permissionKey: 'finance.read', effect: 'deny' }, { permissionKey: 'knowledge.read', effect: 'allow' }] })
 
 vi.mock('../db/index.js', () => {
   const queryFor = (table: unknown) => {
     const name = getTableName(table as never)
-    const rows = name === 'farm_roles'
+    let rows = name === 'farm_roles'
       ? [
           { id: 'role-owner', clonedFrom: 'owner' },
           { id: 'role-supervisor', clonedFrom: 'supervisor' },
@@ -23,7 +23,14 @@ vi.mock('../db/index.js', () => {
             : []
     const chain: Record<string, unknown> = {}
     const same = () => chain
-    Object.assign(chain, { where: same, innerJoin: same, limit: same, then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve) })
+    Object.assign(chain, {
+      where: same, innerJoin: same,
+      limit: () => {
+        if (name === 'farm_roles' && grants.roleUnavailable) rows = []
+        return chain
+      },
+      then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+    })
     return chain
   }
   return {
@@ -37,6 +44,15 @@ vi.mock('../db/index.js', () => {
 vi.mock('./access-revoke.js', () => ({ revokeAllUserAccess: vi.fn() }))
 
 describe('effective role, team, and individual permissions', () => {
+  it('fails closed when the assigned role does not exist for the farm', async () => {
+    grants.roleUnavailable = true
+    const { resolvePermissionKeys } = await import('./farm-roles.js')
+    await expect(resolvePermissionKeys({
+      role: 'supervisor', farmId: 'farm-1', farmRoleId: 'unavailable', userId: 'user-1',
+      rejectUnavailableAssignedRole: true,
+    })).rejects.toThrow('Assigned farm role is unavailable')
+  })
+
   it('does not expand an empty custom role into its supervisor template', async () => {
     grants.role = []; grants.teams = []; grants.overrides = []
     const { resolvePermissionKeys } = await import('./farm-roles.js')

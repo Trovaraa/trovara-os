@@ -90,6 +90,7 @@ export async function resolvePermissionKeys(input: {
   farmId: string
   farmRoleId?: string | null
   userId?: string | null
+  rejectUnavailableAssignedRole?: boolean
 }): Promise<PermissionKey[]> {
   if (input.role === 'owner') {
     return [...SYSTEM_ROLE_TEMPLATES.owner.permissions]
@@ -98,7 +99,14 @@ export async function resolvePermissionKeys(input: {
   await ensureFarmSystemRoles(input.farmId)
 
   let roleId = input.farmRoleId
-  if (!roleId) {
+  if (roleId && input.rejectUnavailableAssignedRole) {
+    const [assigned] = await db
+      .select({ id: farmRoles.id })
+      .from(farmRoles)
+      .where(and(eq(farmRoles.id, roleId), eq(farmRoles.farmId, input.farmId)))
+      .limit(1)
+    if (!assigned) throw new Error('Assigned farm role is unavailable')
+  } else if (!roleId) {
     const [tmpl] = await db
       .select({ id: farmRoles.id })
       .from(farmRoles)

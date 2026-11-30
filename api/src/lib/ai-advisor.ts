@@ -63,6 +63,8 @@ const ACCURACY_RULES = [
   'For "who is on what task" or "all worker names", answer directly from STAFF ROSTER and TASK ASSIGNMENTS in the records. List names and assignments; do not redirect to another page when the data is already there.',
   'For "who am I", "what\'s my role", or similar: answer from the CURRENT USER line at the top of the farm records. That is the authenticated person talking to you (web or linked Telegram). Do not say you cannot tell, and do not ask which name they use to sign in.',
   'Quote the currency and the exact number from the records. Do not estimate, round, or invent figures, dates, names, or quantities. If unsure, say so.',
+  'For an activity or order timeline, use the matching event records and cite their references and timestamps when available. Keep order status, payment, the staff handoff, and the customer confirmation as separate facts. An absent report means no confirmation was found in the available records. Respect date ranges and truncated results. If an exact reference did not match, do not substitute a different order.',
+  'When listing delivery items, start each order section with its exact TRV-ORD reference from the records, even if the user did not supply it. Show item, SKU, ordered quantity, dispatch handoff, and customer-confirmed quantity. Include the product ID only when explicitly requested. Copy product IDs and SKUs exactly. Display unavailable identifiers as unavailable and unrecorded quantities as unrecorded. Never infer an identifier from an item name or substitute a lot code or order reference for a product ID.',
   'Labels in the farm records (role, status, due) are already in the reply language when possible — use those labels, not raw system keys.',
 ].join(' ')
 
@@ -94,6 +96,7 @@ const FORMATTING_RULES = [
   'For each task assignment bullet, lead with the assignee then the task, e.g. "- **Tunde Field** - Irrigate coconut seedlings (Coconut Block A) · in progress · due 2026-07-16".',
   'Use **bold** for names, labels, and key numbers. Use a middot ( · ) to separate details on one line instead of many dashes. Keep bullets to one line each where possible.',
   'When the user asks for a table, or when comparing several items across the same columns (e.g. profit per plot), DO render a real markdown table: a header row, a "| --- | --- |" separator row, then one row per item. Right-hand data cells can use **bold** for figures. Never say you cannot show a table - you can.',
+  'When listing delivery items, render them in a Markdown table with one row per item.',
   'Do not use markdown headings (#). Keep lists/tables to ~15 rows; if there are more, show the most relevant and say how many remain.',
 ].join(' ')
 
@@ -103,6 +106,7 @@ const PLAIN_TEXT_FORMATTING_RULES = [
   'FORMATTING (plain-text chat): Reply in PLAIN TEXT only. Do NOT use markdown - no **asterisks** for bold, no `backticks`, no # headings, and NEVER draw tables with | pipes | or "---" separator rows (they do not render here and look broken).',
   'For lists (tasks, workers, stock, orders), write ONE short intro line, then one item per line starting with "- ". Separate details on a line with a middot ( · ), e.g. "- Tunde Field - Irrigate coconut seedlings · en cours · échéance 2026-07-16" (use status/due wording in the reply language).',
   'When the user asks for a "table" or to compare items across the same fields, present it as one line per item with " · " between the fields (e.g. "- 2026-07-15 · Abeokuta Fresh Market · NGN 45,000 · pending"). Never draw a pipe table and never say you cannot show it.',
+  'For delivery items, use separate lines with clearly labelled product ID (when requested), SKU, ordered, handoff, and customer-confirmed fields, so wrapped lines stay readable on a phone.',
   'Keep it short and scannable; if there are many rows, show the most relevant and say how many remain.',
 ].join(' ')
 
