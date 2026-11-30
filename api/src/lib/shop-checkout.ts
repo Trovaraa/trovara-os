@@ -15,9 +15,9 @@ import { publishCustomerOrder } from './customer-orders.js'
 import { checkDailyOrderVelocity, MAX_ORDER_VALUE_KOBO } from './order-abuse-controls.js'
 import { quoteShopCheckout } from './shop-checkout-quote.js'
 import { resumeShopCheckoutPayment, shopCheckoutPaymentReference } from './shop-checkout-payment.js'
+import { lockShopCheckoutFarm, type ShopCheckoutTransaction } from './shop-delivery-areas.js'
 import { nextShopRecurringCheckout, SHOP_DELIVERY_TIME_ZONE } from './shop-delivery-windows.js'
 
-type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 type Account = { id: string; farmId: string; name: string; email: string; phone: string | null }
 type BasketItem = { productId: string; quantity: number }
 type Frequency = 'weekly' | 'fortnightly' | 'monthly'
@@ -55,7 +55,7 @@ function fingerprint(request: Request): string {
   ])).digest('hex')
 }
 
-async function getAcceptedOrder(tx: Transaction, account: Account, selector: CheckoutSelector) {
+async function getAcceptedOrder(tx: ShopCheckoutTransaction, account: Account, selector: CheckoutSelector) {
   const byKey = 'idempotencyKey' in selector
   if (byKey) {
     // A same-key resume waits if the original creation is still committing.
@@ -109,7 +109,7 @@ export async function createShopCheckout(account: Account, request: Request) {
     }
 
     // Quote and reserve under one farm lock to serialize concurrent pilot sales.
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`shop-checkout-farm:${account.farmId}`}, 0))`)
+    await lockShopCheckoutFarm(tx, account.farmId)
     const [pending] = await tx.select({ orderId: orders.id })
       .from(shopCheckoutAcceptances)
       .innerJoin(orders, and(eq(orders.id, shopCheckoutAcceptances.orderId), eq(orders.farmId, account.farmId)))

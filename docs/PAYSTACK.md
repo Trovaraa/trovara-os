@@ -137,7 +137,9 @@ npm run db:migrate -w api
 
 ## Quoted Shop checkout pilot
 
-Set up the pilot in an isolated environment with a Paystack test key and a Shop build that uses the same OS API. Apply the OS migration first. Leave `SHOP_CHECKOUT_PILOT_AREAS_JSON` empty to retain the existing website checkout. To enable quoted checkout for one farm, set the farm ID and approved delivery areas using the example in `.env.example`, and set a private random `SHOP_CHECKOUT_PILOT_SECRET` of at least 32 bytes. Each area defines a fee in kobo and an order limit per dated delivery window.
+Set up the pilot in an isolated environment with a Paystack test key and a Shop build that uses the same OS API. Apply the OS migrations first. Configure approved delivery areas in **Products → Shop delivery areas**. Each area defines a delivery fee and an order limit for each dated delivery window. Use the same area ID when changing its label, fee or limit. Disable an area to stop new orders there.
+
+To enable quoted checkout for one farm, set `SHOP_CHECKOUT_PILOT_FARM_ID` and a private random `SHOP_CHECKOUT_PILOT_SECRET` of at least 32 bytes. Creating an area in OS does not enable the pilot. Leave both farm selectors unset to retain the existing website checkout. Existing `SHOP_CHECKOUT_PILOT_AREAS_JSON` continues to enable its farm and supply fallback areas. OS changes override the matching ID, including disabled areas. If both selectors are set, they must name the same farm.
 
 Seed priced NGN products with linked inventory in matching units, Family Basket quantities, and an active delivery slot. Customers choose their service area and enter a delivery address. OS validates the area selection. Staff fulfilment review still covers address accuracy.
 

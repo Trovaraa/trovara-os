@@ -1,15 +1,22 @@
 import { randomUUID } from 'node:crypto'
 import { eq } from 'drizzle-orm'
+import { Hono } from 'hono'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import { db } from '../db/index.js'
-import { farms, inventoryItems, orderItems, orders, products, shopDeliverySlots } from '../db/schema.js'
-import { quoteShopCheckout } from './shop-checkout-quote.js'
+import { farms, inventoryItems, orderItems, orders, products, shopDeliverySlots, users } from '../db/schema.js'
+import { productRoutes } from '../routes/products.js'
+import { createSession, SESSION_COOKIE } from './session.js'
+import { publicShopCheckoutPilot, quoteShopCheckout } from './shop-checkout-quote.js'
 
 const farmId = randomUUID()
 const unrelatedFarmId = randomUUID()
 const accountId = randomUUID()
 const productId = randomUUID()
 const slotId = randomUUID()
+const ownerId = randomUUID()
+const unrelatedOwnerId = randomUUID()
+const workerId = randomUUID()
+const app = new Hono().route('/api/products', productRoutes)
 const now = new Date('2026-11-26T12:00:00.000Z')
 const quoteInput = {
   farmId,
@@ -31,11 +38,23 @@ beforeAll(async () => {
     areas: [
       { id: 'central', label: 'Central', deliveryFeeKobo: 15_500, slotCapacity: 1 },
       { id: 'west', label: 'West', deliveryFeeKobo: 18_000, slotCapacity: 1 },
+      { id: 'old-port', label: 'Old port', deliveryFeeKobo: 7_000, slotCapacity: 5 },
     ],
   }))
 
   await db.insert(farms).values([farmId, unrelatedFarmId].map((id) => ({
     id, name: 'Quote fixture farm', slug: `checkout-quote-${id}`, location: 'Fixture',
+  })))
+  await db.insert(users).values([
+    { id: ownerId, farmId, role: 'owner' },
+    { id: unrelatedOwnerId, farmId: unrelatedFarmId, role: 'owner' },
+    { id: workerId, farmId, role: 'field_worker' },
+  ].map((fixture) => ({
+    ...fixture,
+    role: fixture.role as 'owner' | 'field_worker',
+    name: 'Delivery area fixture',
+    email: `area-${fixture.id}@example.invalid`,
+    passwordHash: 'unused-fixture-password-hash',
   })))
   await db.insert(products).values({
     id: productId, farmId, sku: 'QUOTE-PLT', name: 'Plantain', unit: 'kg',
@@ -99,6 +118,73 @@ it('signs authoritative quotes and rechecks prices, tenancy, stock reservations 
   })
   expect(await quoteShopCheckout({ ...quoteInput, deliveryAreaId: 'west' }, db, { now })).toMatchObject({
     quote: { totalKobo: 180_000 },
+  })
+  expect(outbound).not.toHaveBeenCalled()
+})
+
+it('manages farm-scoped delivery areas and revalidates stored policy at checkout', async () => {
+  const [owner, otherOwner, worker] = await Promise.all([
+    createSession(ownerId), createSession(unrelatedOwnerId), createSession(workerId),
+  ])
+  const base = '/api/products/delivery-areas'
+  const request = (method: string, session?: string, id = '', body?: object) => app.request(
+    base + (id ? `/${id}` : ''),
+    {
+      method,
+      headers: {
+        ...(session && { Cookie: `${SESSION_COOKIE}=${session}` }),
+        ...(body && { 'Content-Type': 'application/json' }),
+      },
+      ...(body && { body: JSON.stringify(body) }),
+    },
+  )
+  expect((await request('GET')).status).toBe(401)
+  expect((await request('GET', worker)).status).toBe(403)
+  expect(await (await request('GET', otherOwner)).json()).toEqual({ deliveryAreas: [] })
+  expect((await request('PATCH', otherOwner, 'old-port', { active: false })).status).toBe(404)
+  expect((await request('PATCH', owner, 'old-port', { id: 'new-port' })).status).toBe(400)
+  expect((await request('POST', owner, '', {
+    id: 'old-port', label: 'Duplicate legacy ID', deliveryFeeKobo: 0, slotCapacity: 2,
+  })).status).toBe(409)
+
+  expect(await (await request('PATCH', owner, 'old-port', { active: false })).json()).toEqual({
+    deliveryArea: {
+      id: 'old-port', label: 'Old port', deliveryFeeKobo: 7_000, slotCapacity: 5, active: false,
+    },
+  })
+  expect(await publicShopCheckoutPilot(farmId)).toEqual({
+    enabled: true, areas: [{ id: 'central', label: 'Central' }, { id: 'west', label: 'West' }],
+  })
+
+  const area = { id: 'north', label: 'North', deliveryFeeKobo: 21_000, slotCapacity: 2 }
+  expect((await request('POST', worker, '', area)).status).toBe(403)
+  const created = await request('POST', owner, '', area)
+  expect(created.status).toBe(201)
+  expect(await created.json()).toEqual({ deliveryArea: { ...area, active: true } })
+  expect(await publicShopCheckoutPilot(farmId)).toEqual({
+    enabled: true,
+    areas: [{ id: 'central', label: 'Central' }, { id: 'west', label: 'West' }, { id: 'north', label: 'North' }],
+  })
+
+  vi.stubEnv('SHOP_CHECKOUT_PILOT_AREAS_JSON', '')
+  expect(await publicShopCheckoutPilot(farmId)).toEqual({ enabled: false, areas: [] })
+  vi.stubEnv('SHOP_CHECKOUT_PILOT_FARM_ID', farmId)
+  expect(await publicShopCheckoutPilot(farmId)).toEqual({
+    enabled: true, areas: [{ id: 'north', label: 'North' }],
+  })
+  const input = { ...quoteInput, deliveryAreaId: 'north' }
+  const initial = await quoteShopCheckout(input, db, { now })
+  if (!('quote' in initial) || !initial.quote) throw new Error('The stored delivery area was not available')
+  expect(initial.quote.deliveryFeeKobo).toBe(area.deliveryFeeKobo)
+
+  expect((await request('PATCH', owner, 'north', { label: 'North district', deliveryFeeKobo: 25_000 })).status).toBe(200)
+  const version = initial.quote.version
+  expect(await db.transaction((tx) => quoteShopCheckout(input, tx, { now, version }))).toMatchObject({
+    status: 409, issue: { code: 'checkout_quote_changed', quote: { deliveryAreaLabel: 'North district', deliveryFeeKobo: 25_000 } },
+  })
+  expect((await request('PATCH', owner, 'north', { active: false })).status).toBe(200)
+  expect(await quoteShopCheckout(input, db, { now })).toMatchObject({
+    status: 400, issue: { code: 'delivery_area_unavailable' },
   })
   expect(outbound).not.toHaveBeenCalled()
 })

@@ -318,7 +318,7 @@ customerShopRoutes.get('/catalog', async (c) => {
     familyBasketAvailable: familyBasketProducts.length > 0 && familyBasketProducts.every((product) => product.active),
     deliverySlots,
     deliveryTimeZone: SHOP_DELIVERY_TIME_ZONE,
-    checkoutPilot: publicShopCheckoutPilot(farm.id),
+    checkoutPilot: await publicShopCheckoutPilot(farm.id),
   })
 })
 

@@ -1921,6 +1921,27 @@ export const shopDeliverySlots = pgTable(
   ],
 )
 
+// The area ID is stable within each farm, including when a configured area is disabled.
+export const shopDeliveryAreas = pgTable(
+  'shop_delivery_areas',
+  {
+    farmId: uuid('farm_id').references(() => farms.id, { onDelete: 'cascade' }).notNull(),
+    id: text('id').notNull(),
+    label: text('label').notNull(),
+    deliveryFeeKobo: integer('delivery_fee_kobo').notNull(),
+    slotCapacity: integer('slot_capacity').notNull(),
+    active: boolean('active').default(true).notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.farmId, t.id] }),
+    check('shop_delivery_areas_id_check', sql`${t.id} ~ '^[a-z0-9][a-z0-9-]{0,63}$'`),
+    check('shop_delivery_areas_label_check', sql`char_length(trim(${t.label})) between 1 and 100`),
+    check('shop_delivery_areas_fee_check', sql`${t.deliveryFeeKobo} >= 0`),
+    check('shop_delivery_areas_capacity_check', sql`${t.slotCapacity} > 0`),
+  ],
+)
+
 export const orders = pgTable(
   'orders',
   {

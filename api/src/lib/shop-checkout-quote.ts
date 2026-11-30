@@ -5,30 +5,23 @@ import { db } from '../db/index.js'
 import { inventoryItems, orderItems, orders, products, shopDeliverySlots } from '../db/schema.js'
 import { MAX_ORDER_VALUE_KOBO } from './order-abuse-controls.js'
 import { isPaystackConfigured } from './paystack.js'
+import {
+  listShopDeliveryAreas,
+  shopDeliveryAreaIdSchema,
+  shopDeliveryPilotScope,
+  type ShopCheckoutTransaction,
+} from './shop-delivery-areas.js'
 import { shopDeliveryWindowOn } from './shop-delivery-windows.js'
 
 const INTEGER_LIMIT = 2_147_483_647
 const QUOTE_MS = 10 * 60 * 1000
-const areaIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/)
-const areaSchema = z.object({
-  id: areaIdSchema,
-  label: z.string().trim().min(1).max(100),
-  deliveryFeeKobo: z.number().int().min(0).max(INTEGER_LIMIT),
-  slotCapacity: z.number().int().positive().max(INTEGER_LIMIT),
-})
-const pilotSchema = z.object({
-  farmId: z.string().uuid(),
-  areas: z.array(areaSchema).nonempty().max(50)
-    .refine((areas) => new Set(areas.map(({ id }) => id)).size === areas.length),
-})
 
 export const shopCheckoutSelectionSchema = z.object({
-  deliveryAreaId: areaIdSchema,
+  deliveryAreaId: shopDeliveryAreaIdSchema,
   deliverySlotId: z.string().uuid(),
   deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
 })
 
-type ShopCheckoutTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 type ShopCheckoutReader = typeof db | ShopCheckoutTransaction
 type BasketItem = { productId: string; quantity: number }
 type QuoteInput = z.infer<typeof shopCheckoutSelectionSchema> & {
@@ -39,34 +32,26 @@ type QuoteInput = z.infer<typeof shopCheckoutSelectionSchema> & {
 }
 type Pilot = { status: 'disabled' | 'unavailable' } | {
   status: 'ready'
-  areas: z.infer<typeof areaSchema>[]
   secret: string
 }
 
 export function readShopCheckoutPilot(farmId: string): Pilot {
-  const raw = process.env.SHOP_CHECKOUT_PILOT_AREAS_JSON?.trim()
-  if (!raw) return { status: 'disabled' }
-
-  let result
-  try {
-    result = pilotSchema.safeParse(JSON.parse(raw))
-  } catch {
-    return { status: 'unavailable' }
-  }
-  if (!result.success) return { status: 'unavailable' }
-  if (result.data.farmId.toLowerCase() !== farmId.toLowerCase()) return { status: 'disabled' }
+  const scope = shopDeliveryPilotScope(farmId)
+  if (scope === 'disabled') return { status: 'disabled' }
+  if (scope === 'invalid') return { status: 'unavailable' }
   const secret = process.env.SHOP_CHECKOUT_PILOT_SECRET?.trim()
   if (!secret || Buffer.byteLength(secret) < 32 || !isPaystackConfigured()) {
     return { status: 'unavailable' }
   }
-  return { status: 'ready', areas: result.data.areas, secret }
+  return { status: 'ready', secret }
 }
 
-export function publicShopCheckoutPilot(farmId: string) {
+export async function publicShopCheckoutPilot(farmId: string) {
   const pilot = readShopCheckoutPilot(farmId)
+  const areas = pilot.status === 'ready' ? await listShopDeliveryAreas(farmId) : []
   return {
     enabled: pilot.status !== 'disabled',
-    areas: pilot.status === 'ready' ? pilot.areas.map(({ id, label }) => ({ id, label })) : [],
+    areas: areas.flatMap(({ id, label, active }) => active ? [{ id, label }] : []),
   }
 }
 
@@ -192,7 +177,8 @@ export async function quoteShopCheckout(
   if (pilot.status !== 'ready') {
     return quoteIssue(503, 'checkout_unavailable', 'Online checkout is unavailable right now.')
   }
-  const area = pilot.areas.find(({ id }) => id === input.deliveryAreaId)
+  const areas = await listShopDeliveryAreas(input.farmId, reader)
+  const area = areas.find(({ id, active }) => active && id === input.deliveryAreaId)
   if (!area) {
     return quoteIssue(400, 'delivery_area_unavailable', 'Choose a delivery area we currently serve.')
   }

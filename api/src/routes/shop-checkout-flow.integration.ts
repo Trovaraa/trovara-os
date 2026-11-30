@@ -13,6 +13,7 @@ import { createSession, hashPassword, SESSION_COOKIE } from '../lib/session.js'
 import { securityMiddleware } from '../middleware/security.js'
 import { customerShopRoutes } from './customer-shop.js'
 import { paystackRoutes } from './paystack.js'
+import { productRoutes } from './products.js'
 import { salesRoutes } from './sales.js'
 
 const fixtureSecret = 'local-checkout-fixture-no-network'
@@ -30,6 +31,7 @@ const app = new Hono()
   .use('*', csrfMiddleware)
   .route('/shop', customerShopRoutes)
   .route('/api/paystack', paystackRoutes)
+  .route('/api/products', productRoutes)
   .route('/api/sales', salesRoutes)
 
 type Transaction = { reference: string; amount: number; currency: string; status: string }
@@ -251,4 +253,26 @@ it('verifies an account, restores its basket, confirms a quote, and reconciles o
   const invoice = await request(`/api/sales/${order!.id}/invoice`, { cookies: staffCookies })
   expect(invoice.status).toBe(200)
   expect(await invoice.text()).toContain('Delivery fee ₦325.37')
+
+  const slotPath = `/api/products/delivery-slots/${slotId}`
+  const changeSlot = (path: string, body: unknown) => request(path, { method: 'PATCH', cookies: staffCookies, body })
+  expect((await changeSlot(slotPath, { startTime: '14:00' })).status).toBe(400)
+  expect((await changeSlot(slotPath, { startTime: '11:00' })).status).toBe(409)
+  expect(await (await changeSlot(slotPath, { label: 'Revised label', active: false })).json()).toMatchObject({
+    deliverySlot: { id: slotId, label: 'Revised label', active: false },
+  })
+  expect((await (await request('/shop/catalog')).json()).deliverySlots).toEqual([])
+  expect((await (await request('/shop/orders', { cookies })).json()).orders).toMatchObject([reviewedOrder])
+
+  const createSlot = (body: unknown) => request('/api/products/delivery-slots', { method: 'POST', cookies: staffCookies, body })
+  expect((await createSlot({ label: 'Invalid window', dayOfWeek: 1, startTime: '14:00', endTime: '13:00' })).status).toBe(400)
+  const created = await createSlot({ label: 'New window', dayOfWeek: 1, startTime: '10:00', endTime: '13:00' })
+  expect(created.status).toBe(201)
+  const newSlotId = (await created.json()).deliverySlot.id
+  const edited = await changeSlot(`/api/products/delivery-slots/${newSlotId}`, { dayOfWeek: 2, startTime: '11:00' })
+  expect(edited.status).toBe(200)
+  expect(await edited.json()).toMatchObject({ deliverySlot: { id: newSlotId, dayOfWeek: 2 } })
+  expect((await (await request('/shop/catalog')).json()).deliverySlots).toMatchObject([
+    { id: newSlotId, dayOfWeek: 2 },
+  ])
 })

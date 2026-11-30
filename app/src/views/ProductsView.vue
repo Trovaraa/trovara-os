@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/AppLayout.vue'
 import CollapsibleSection from '@/components/CollapsibleSection.vue'
+import ShopDeliverySettings from '@/components/ShopDeliverySettings.vue'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth'
 
@@ -38,22 +39,10 @@ type InventoryOption = {
   productId?: string | null
 }
 
-type DeliverySlot = {
-  id: string
-  label: string
-  dayOfWeek: number
-  startTime: string
-  endTime: string
-  cutoffHours: number
-  active: boolean
-  sortOrder: number
-}
-
 const UNIT_OPTIONS = ['kg', 'tonne', 'crate', 'tray', 'bag', 'bunch', 'piece', 'pack', 'bird', 'litre', 'unit']
 
 const products = ref<Product[]>([])
 const inventoryOptions = ref<InventoryOption[]>([])
-const deliverySlots = ref<DeliverySlot[]>([])
 const loading = ref(true)
 const error = ref<string | null>(null)
 
@@ -77,15 +66,6 @@ const editCategory = ref('fresh_from_trovara')
 const editFamilyBasketQuantity = ref(0)
 const editInventoryItemId = ref('')
 const savingEdit = ref(false)
-const newDelivery = reactive({
-  label: '',
-  dayOfWeek: 6,
-  startTime: '09:00',
-  endTime: '13:00',
-  cutoffHours: 24,
-})
-const savingDelivery = ref(false)
-
 function nairaToKobo(naira: number | ''): number {
   if (naira === '' || Number.isNaN(Number(naira))) return 0
   return Math.round(Number(naira) * 100)
@@ -102,14 +82,12 @@ async function load() {
   loading.value = true
   error.value = null
   try {
-    const [productData, inventoryData, deliveryData] = await Promise.all([
+    const [productData, inventoryData] = await Promise.all([
       api<{ products: Product[] }>('/api/products'),
       api<{ items: InventoryOption[] }>('/api/inventory'),
-      api<{ deliverySlots: DeliverySlot[] }>('/api/products/delivery-slots'),
     ])
     products.value = productData.products
     inventoryOptions.value = inventoryData.items ?? []
-    deliverySlots.value = deliveryData.deliverySlots ?? []
   } catch (e) {
     error.value = e instanceof Error ? e.message : t('products.loadFailed')
   } finally {
@@ -202,54 +180,6 @@ async function saveEdit() {
     savingEdit.value = false
   }
 }
-
-async function addDeliverySlot() {
-  if (!newDelivery.label.trim()) return
-  savingDelivery.value = true
-  error.value = null
-  try {
-    await api('/api/products/delivery-slots', {
-      method: 'POST',
-      body: JSON.stringify({
-        ...newDelivery,
-        label: newDelivery.label.trim(),
-        sortOrder: deliverySlots.value.length + 1,
-      }),
-    })
-    newDelivery.label = ''
-    await load()
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : t('products.deliverySaveFailed')
-  } finally {
-    savingDelivery.value = false
-  }
-}
-
-async function toggleDeliverySlot(slot: DeliverySlot) {
-  savingDelivery.value = true
-  error.value = null
-  try {
-    await api(`/api/products/delivery-slots/${slot.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ active: !slot.active }),
-    })
-    await load()
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : t('products.deliverySaveFailed')
-  } finally {
-    savingDelivery.value = false
-  }
-}
-
-const dayNames = computed(() => [
-  t('products.sunday'),
-  t('products.monday'),
-  t('products.tuesday'),
-  t('products.wednesday'),
-  t('products.thursday'),
-  t('products.friday'),
-  t('products.saturday'),
-])
 
 async function deactivate(p: Product) {
   error.value = null
@@ -352,87 +282,7 @@ async function deactivate(p: Product) {
       </div>
     </CollapsibleSection>
 
-    <CollapsibleSection
-      class="mt-4"
-      :title="t('products.deliveryDays')"
-      :default-open="false"
-      test-id="products-delivery-section"
-    >
-      <p class="mb-4 text-sm text-slate-400">{{ t('products.deliveryDaysHint') }}</p>
-      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-[1.5fr_1fr_1fr_1fr_1fr_auto]">
-        <label class="block">
-          <span class="text-xs text-slate-400">{{ t('products.deliveryLabel') }}</span>
-          <input
-            v-model="newDelivery.label"
-            class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
-        </label>
-        <label class="block">
-          <span class="text-xs text-slate-400">{{ t('products.deliveryDay') }}</span>
-          <select
-            v-model.number="newDelivery.dayOfWeek"
-            class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          >
-            <option v-for="(day, index) in dayNames" :key="day" :value="index">{{ day }}</option>
-          </select>
-        </label>
-        <label class="block">
-          <span class="text-xs text-slate-400">{{ t('products.startTime') }}</span>
-          <input
-            v-model="newDelivery.startTime"
-            type="time"
-            class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
-        </label>
-        <label class="block">
-          <span class="text-xs text-slate-400">{{ t('products.endTime') }}</span>
-          <input
-            v-model="newDelivery.endTime"
-            type="time"
-            class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
-        </label>
-        <label class="block">
-          <span class="text-xs text-slate-400">{{ t('products.cutoffHours') }}</span>
-          <input
-            v-model.number="newDelivery.cutoffHours"
-            type="number"
-            min="0"
-            class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
-        </label>
-        <button
-          :disabled="savingDelivery || !newDelivery.label.trim()"
-          class="self-end px-4 py-2 rounded-lg bg-farm-green/20 text-farm-green text-sm font-semibold hover:bg-farm-green/30 disabled:opacity-40"
-          @click="addDeliverySlot"
-        >
-          {{ t('products.addDeliveryDay') }}
-        </button>
-      </div>
-      <div v-if="deliverySlots.length" class="mt-4 grid gap-2 sm:grid-cols-2">
-        <div
-          v-for="slot in deliverySlots"
-          :key="slot.id"
-          class="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3"
-          :class="{ 'opacity-50': !slot.active }"
-        >
-          <div>
-            <p class="font-semibold text-white">{{ slot.label }}</p>
-            <p class="text-xs text-slate-400">
-              {{ dayNames[slot.dayOfWeek] }} · {{ slot.startTime }}–{{ slot.endTime }} ·
-              {{ slot.cutoffHours }}h {{ t('products.cutoffHours').toLowerCase() }}
-            </p>
-          </div>
-          <button
-            class="rounded-lg bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-            :disabled="savingDelivery"
-            @click="toggleDeliverySlot(slot)"
-          >
-            {{ slot.active ? t('products.disable') : t('products.enable') }}
-          </button>
-        </div>
-      </div>
-    </CollapsibleSection>
+    <ShopDeliverySettings />
 
     <div v-if="loading" class="mt-8 text-slate-400">{{ t('products.loading') }}</div>
 
