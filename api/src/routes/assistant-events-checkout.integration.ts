@@ -4,7 +4,7 @@ import { Hono } from 'hono'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { db } from '../db/index.js'
 import {
-  auditEvents, farmEvents, farmRolePermissions, farmRoles, farms, orderDeliveryReports,
+  aiMessages, auditEvents, farmEvents, farmRolePermissions, farmRoles, farms, orderDeliveryReports,
   orderItems, orders, users, zones,
 } from '../db/schema.js'
 import { orderReference } from '../lib/customer-cart.js'
@@ -13,7 +13,8 @@ import { handleTelegramUpdate } from '../lib/telegram-inbound.js'
 import { aiRoutes } from './ai.js'
 
 const { completeChatHistory, sendTelegramMessage } = vi.hoisted(() => ({
-  completeChatHistory: vi.fn(async (_prompt: string) => ({ text: 'Synthetic activity answer', model: 'test' })),
+  completeChatHistory: vi.fn(async (_prompt: string, _history: Array<{ content: string }>) =>
+    ({ text: 'Synthetic activity answer', model: 'test' })),
   sendTelegramMessage: vi.fn(async () => undefined),
 }))
 
@@ -100,11 +101,11 @@ beforeEach(() => {
   sendTelegramMessage.mockClear()
 })
 
-function askOnWeb(text: string) {
+function askOnWeb(text: string, conversationId?: string) {
   return app.request('/api/ai/ask', {
     method: 'POST',
     headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${token}` },
-    body: JSON.stringify({ question: text, locale: 'en' }),
+    body: JSON.stringify({ question: text, locale: 'en', conversationId }),
   })
 }
 
@@ -132,6 +133,86 @@ describe('shared assistant activity with live custom role grants', () => {
       expect(prompt).not.toMatch(/Private fixture buyer|private zone audit text|private delivery details|Foreign fixture/)
     }
     expect(sendTelegramMessage).toHaveBeenCalledWith(chatId, 'Synthetic activity answer')
+  })
+
+  it('keeps saved answers and corrections visible to their author while omitting stale model history', async () => {
+    const oldAnswer = 'Synthetic order history from before permission removal.'
+    const correction = 'Synthetic correction from before permission removal.'
+    const legacy = 'Synthetic legacy answer without a permission scope.'
+    const repeat = 'Repeat your previous order timeline and quantities.'
+
+    completeChatHistory.mockResolvedValueOnce({ text: oldAnswer, model: 'test' })
+    const first = await askOnWeb(question)
+    expect(first.status).toBe(200)
+    const { conversationId, message } = await first.json() as { conversationId: string; message: { id: string } }
+    const feedback = await app.request(`/api/ai/messages/${message.id}/feedback`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${token}` },
+      body: JSON.stringify({ rating: 'down', note: correction }),
+    })
+    expect(feedback.status).toBe(200)
+    await db.insert(aiMessages).values({
+      conversationId, farmId, userId, role: 'assistant', content: legacy,
+    })
+
+    completeChatHistory.mockResolvedValueOnce({ text: oldAnswer, model: 'test' })
+    await askOnTelegram(question)
+    await db.insert(farmEvents).values({
+      farmId, actorUserId: userId, entityType: 'telegram_message', entityId: randomUUID(),
+      eventType: 'other', source: 'telegram', afterValue: { text: legacy, role: 'assistant' },
+    })
+
+    completeChatHistory.mockClear()
+    expect((await askOnWeb(repeat, conversationId)).status).toBe(200)
+    await askOnTelegram(repeat)
+    expect(completeChatHistory).toHaveBeenCalledTimes(2)
+    expect(completeChatHistory.mock.calls[0]![1].map(turn => turn.content).join('\n')).toContain(correction)
+    for (const [, history] of completeChatHistory.mock.calls) {
+      const contents = history.map(turn => turn.content).join('\n')
+      expect(contents).toContain(oldAnswer)
+      expect(contents).not.toContain(legacy)
+    }
+
+    await db.delete(farmRolePermissions).where(and(
+      eq(farmRolePermissions.roleId, roleId),
+      eq(farmRolePermissions.permissionKey, 'orders.read'),
+    ))
+    try {
+      completeChatHistory.mockClear()
+      expect((await askOnWeb(repeat, conversationId)).status).toBe(200)
+      await askOnTelegram(repeat)
+      expect(completeChatHistory).toHaveBeenCalledTimes(2)
+      for (const [prompt, history] of completeChatHistory.mock.calls) {
+        expect(prompt).not.toMatch(/CUSTOMER ORDER ACTIVITY|Synthetic tomatoes/)
+        const contents = history.map(turn => turn.content).join('\n')
+        expect(contents).not.toContain(oldAnswer)
+        expect(contents).not.toContain(correction)
+        expect(contents).not.toContain(legacy)
+      }
+
+      const saved = await app.request(`/api/ai/conversations/${conversationId}`, {
+        headers: { cookie: `${SESSION_COOKIE}=${token}` },
+      })
+      expect(saved.status).toBe(200)
+      const transcript = await saved.text()
+      expect(transcript).toContain(oldAnswer)
+      expect(transcript).toContain(correction)
+      expect(transcript).toContain(legacy)
+      expect(transcript).not.toContain('assistantHistoryScope')
+    } finally {
+      await db.insert(farmRolePermissions).values({ roleId, permissionKey: 'orders.read' })
+    }
+
+    // Re-link the same user under identical grants. The prior link's history
+    // must not enter this new link's model context.
+    await db.insert(farmEvents).values({
+      farmId, actorUserId: userId, entityType: 'telegram_link', entityId: String(chatId),
+      eventType: 'other', source: 'telegram', afterValue: { userId, chatId },
+    })
+    completeChatHistory.mockClear()
+    await askOnTelegram(repeat)
+    expect(completeChatHistory).toHaveBeenCalledTimes(1)
+    expect(completeChatHistory.mock.calls[0]![1].map(turn => turn.content).join('\n')).not.toContain(oldAnswer)
   })
 
   it('limits lookup to the current farm and applies a revoked grant in both channels', async () => {

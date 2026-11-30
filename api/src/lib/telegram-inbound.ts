@@ -540,6 +540,7 @@ async function handleLinkedTextInner(
       text: canonical.english,
       role: 'user',
       direction: 'inbound',
+      telegramHistoryScope: user.telegramHistoryScope,
       extra: {
         sourceLocale: canonical.sourceLocale,
         translationStatus: canonical.status,
@@ -604,6 +605,7 @@ async function handlePhoto(dbUser: TelegramStaffUser, chatId: number, msg: NonNu
     text: canonicalCaption ? `[photo] ${canonicalCaption.english}` : '[photo]',
     role: 'user',
     direction: 'inbound',
+    telegramHistoryScope: user.telegramHistoryScope,
     extra: {
       kind: 'image',
       ...(canonicalCaption
@@ -742,6 +744,7 @@ async function handleVoice(dbUser: TelegramStaffUser, chatId: number, msg: NonNu
     text: canonical.english,
     role: 'user',
     direction: 'inbound',
+    telegramHistoryScope: user.telegramHistoryScope,
     extra: {
       kind: 'voice',
       sourceLocale: canonical.sourceLocale,

@@ -177,7 +177,7 @@ export async function revokeTelegramLink(userId: string): Promise<void> {
 
 export async function resolveActiveTelegramLink(
   chatId: number,
-): Promise<(typeof users.$inferSelect) | undefined> {
+): Promise<(typeof users.$inferSelect & { telegramLinkId: string }) | undefined> {
   const [link] = await db
     .select()
     .from(farmEvents)
@@ -193,5 +193,5 @@ export async function resolveActiveTelegramLink(
 
   const [u] = await db.select().from(users).where(eq(users.id, userId)).limit(1)
   if (!u || !u.active) return undefined
-  return u
+  return { ...u, telegramLinkId: link.id }
 }

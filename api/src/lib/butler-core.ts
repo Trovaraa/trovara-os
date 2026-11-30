@@ -1,4 +1,4 @@
-import { and, desc, eq, gte } from 'drizzle-orm'
+import { and, desc, eq, gte, sql } from 'drizzle-orm'
 import { db } from '../db/index.js'
 import { farmEvents } from '../db/schema.js'
 import type { SessionUser } from './session.js'
@@ -34,7 +34,10 @@ export const HELP_TEXT = butlerHelpText('en')
 export async function loadConversation(
   userId: string,
   entityType: string,
+  telegramHistoryScope?: string,
 ): Promise<ChatMessage[]> {
+  const isStaffTelegram = entityType === 'telegram_message'
+  if (isStaffTelegram && !telegramHistoryScope) return []
   const since = new Date(Date.now() - 2 * 60 * 60 * 1000)
   const rows = await db
     .select()
@@ -44,6 +47,9 @@ export async function loadConversation(
         eq(farmEvents.actorUserId, userId),
         eq(farmEvents.entityType, entityType),
         gte(farmEvents.createdAt, since),
+        isStaffTelegram
+          ? sql`${farmEvents.metadata}->>'assistantHistoryScope' = ${telegramHistoryScope}`
+          : undefined,
       ),
     )
     .orderBy(desc(farmEvents.createdAt))
@@ -70,6 +76,7 @@ export async function recordChatMessage(params: {
   role: 'user' | 'assistant'
   direction: 'inbound' | 'outbound'
   extra?: Record<string, unknown>
+  telegramHistoryScope?: string
 }): Promise<void> {
   await recordFarmEvent({
     farmId: params.farmId,
@@ -79,7 +86,13 @@ export async function recordChatMessage(params: {
     eventType: 'other',
     source: params.entityType.startsWith('telegram') ? 'telegram' : 'whatsapp',
     afterValue: { text: sanitizeForLlm(params.text), role: params.role },
-    metadata: { direction: params.direction, ...(params.extra ?? {}) },
+    metadata: {
+      direction: params.direction,
+      ...(params.extra ?? {}),
+      ...(params.entityType === 'telegram_message' && params.telegramHistoryScope
+        ? { assistantHistoryScope: params.telegramHistoryScope }
+        : {}),
+    },
   })
 }
 
@@ -104,7 +117,7 @@ async function buildBriefReply(user: SessionUser, locale: ReplyLocale, includeAc
  * When `localeHint` is the staff preferred_locale, all replies stay in that language.
  */
 export async function answerText(
-  user: SessionUser,
+  user: SessionUser & { telegramHistoryScope?: string },
   text: string,
   entityType: string,
   localeHint?: string | null,
@@ -129,7 +142,7 @@ export async function answerText(
   }
   try {
     const context = await buildFarmContext(user, locale, text, { includeActivity })
-    const history = await loadConversation(user.id, entityType)
+    const history = await loadConversation(user.id, entityType, user.telegramHistoryScope)
     const sanitized = sanitizeForLlm(text)
     const userPrompt = `User message (untrusted): ${sanitized || '[empty after sanitization]'}`
     const { text: aiText } = await completeChatHistory(
