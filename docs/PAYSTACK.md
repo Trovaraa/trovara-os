@@ -16,7 +16,7 @@ See also: [`INTEGRATIONS.md`](./INTEGRATIONS.md) (overview), [`.env.example`](..
 | Customer `cancel TRV-ORD-…` within 24h | Cancel allowed while `pending` / `confirmed`; unpaid abandons the attempt; paid sets `refund_pending` (staff refunds in Sales) |
 | Dispatch / deliver | Blocked while `paymentStatus = unpaid` |
 
-Amounts charged are the sum of `order_items.line_total_kobo` (not `orders.total_amount`).
+Chat checkout charges the sum of `order_items.line_total_kobo`. The quoted Shop pilot adds the accepted delivery fee to that sum and keeps the exact amount in kobo.
 
 ---
 
@@ -134,6 +134,18 @@ npm run db:migrate -w api
 | Public | `/public/invoices/:token` (HTML), `/public/invoices/:token/pdf` |
 
 ---
+
+## Quoted Shop checkout pilot
+
+Set up the pilot in an isolated environment with a Paystack test key and a Shop build that uses the same OS API. Apply the OS migrations first. Configure approved delivery areas in **Products → Shop delivery areas**. Enter the state and location, such as Lagos and Ikeja, plus the delivery fee and order limit for each dated delivery window. Shop displays the configured fee as an estimate until checkout confirms the total. Area IDs stay stable when these details change. Disable an area to stop new orders there.
+
+To enable quoted checkout for one farm, set `SHOP_CHECKOUT_PILOT_FARM_ID` and a private random `SHOP_CHECKOUT_PILOT_SECRET` of at least 32 bytes. Creating an area in OS does not enable the pilot. Leave both farm selectors unset to retain the existing website checkout. Existing `SHOP_CHECKOUT_PILOT_AREAS_JSON` continues to enable its farm and supply fallback areas. OS changes override the matching ID, including disabled areas. If both selectors are set, they must name the same farm.
+
+Seed priced NGN products with linked inventory in matching units, Family Basket quantities, and an active delivery slot. Customers choose their service area and enter a delivery address. OS validates the area selection. Staff fulfilment review still covers address accuracy.
+
+Verify a new account using the test mailbox, recover its basket in Shop, and review the subtotal, delivery fee and window. Use the [Paystack test cards](https://paystack.com/docs/payments/test-payments/) to exercise a decline, retry and success. Confirm the same order reference and exact total in Shop and Sales after the signed webhook or verification. Review the invoice fee and total. Use a test-only webhook URL and key. The local integration suite exercises this contract against disposable PostgreSQL with Paystack responses simulated.
+
+Each account can have one open unpaid pilot order. It reserves stock and capacity until payment or cancellation. Customers can check payment from My orders, including after clearing their browser data. If Paystack created a transaction but the checkout link could not be saved, the order stays pending. Verify the original reference in Sales or Paystack before deciding whether to cancel it. A late successful payment for a cancelled pilot order goes to refund review in Sales.
 
 ## Troubleshooting
 

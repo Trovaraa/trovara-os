@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/AppLayout.vue'
+import OrderDeliveryVerification, { type DeliveryVerification } from '@/components/sales/OrderDeliveryVerification.vue'
 import { useAuthStore } from '@/stores/auth'
 import { api, resolveApiUrl } from '@/lib/api'
 
@@ -18,6 +19,7 @@ function paymentStatusLabel(status: string): string {
 }
 
 type OrderItem = {
+  orderItemId?: string
   productName: string
   unit: string
   quantity: number
@@ -32,6 +34,9 @@ type Order = {
   status: string
   paymentStatus?: string
   totalAmount: number
+  checkoutTotalKobo?: number | null
+  deliveryAreaLabel?: string | null
+  deliveryFeeKobo?: number
   currency: string
   lotId?: string
   lotCode?: string
@@ -39,6 +44,7 @@ type Order = {
   customerContactId?: string | null
   reference?: string
   items?: OrderItem[]
+  deliveryVerification?: DeliveryVerification
   notes?: string
   dispatchedAt?: string
   deliveryPhotoUrl?: string | null
@@ -140,6 +146,10 @@ function canRefund(order: Order): boolean {
 
 function canResendPayLink(order: Order): boolean {
   return order.paymentStatus === 'unpaid'
+}
+
+function canRecordHandoff(order: Order): boolean {
+  return order.status === 'dispatched' || order.status === 'delivered'
 }
 
 async function load() {
@@ -329,12 +339,15 @@ function closeCustomer() {
               <span v-if="order.cancelledBy"> · {{ order.cancelledBy }}</span>
             </p>
             <p class="text-lg font-mono text-farm-gold mt-2">
-              <template v-if="order.totalAmount > 0">
-                {{ formatAmount(order.totalAmount, order.currency) }}
+              <template v-if="order.checkoutTotalKobo != null || order.totalAmount > 0">
+                {{ formatAmount(order.checkoutTotalKobo == null ? order.totalAmount : order.checkoutTotalKobo / 100, order.currency) }}
               </template>
               <template v-else>
                 {{ t('sales.priceOnRequest') }}
               </template>
+            </p>
+            <p v-if="order.deliveryAreaLabel && order.deliveryFeeKobo != null" class="mt-1 text-xs text-slate-400">
+              {{ order.deliveryAreaLabel }} · {{ t('sales.deliveryFee') }} {{ formatAmount(order.deliveryFeeKobo / 100, order.currency) }}
             </p>
 
             <ul v-if="order.items && order.items.length" class="mt-2 space-y-0.5">
@@ -454,6 +467,16 @@ function closeCustomer() {
         <p v-if="order.deliveryPhotoUrl" class="text-xs text-slate-500 mt-1">
           Delivery photo on file
         </p>
+        <OrderDeliveryVerification
+          v-if="order.items?.length && order.deliveryVerification
+            && (canRecordHandoff(order) || order.deliveryVerification.dispatch || order.deliveryVerification.customer)"
+          :order-id="order.id"
+          :reference="order.reference"
+          :items="order.items"
+          :verification="order.deliveryVerification"
+          :can-record="auth.canManageOrders && canRecordHandoff(order)"
+          @recorded="order.deliveryVerification = $event"
+        />
       </div>
     </div>
 

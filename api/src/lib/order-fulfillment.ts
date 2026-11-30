@@ -1,4 +1,4 @@
-import { and, desc, eq, isNotNull, isNull } from 'drizzle-orm'
+import { and, desc, eq, isNotNull, isNull, sql } from 'drizzle-orm'
 import { db } from '../db/index.js'
 import { customerContacts, orderItems, orders, users } from '../db/schema.js'
 import type { PreferredLocale, UserRole } from '../db/schema.js'
@@ -234,7 +234,18 @@ export async function transitionOrder(params: {
 
   const [order] = await db
     .update(orders)
-    .set(updates)
+    .set({
+      ...updates,
+      ...(existing.deliveryAreaId && params.toStatus === 'cancelled' && {
+        cancelledAt: new Date(),
+        // Read the payment status from the row being updated. A webhook may
+        // have settled the checkout after the cancellation screen loaded.
+        paymentStatus: sql`case when ${orders.paymentStatus} in ('paid', 'partially_refunded')
+          then 'refund_pending'::payment_status else ${orders.paymentStatus} end`,
+        refundRequestedAt: sql`case when ${orders.paymentStatus} in ('paid', 'partially_refunded')
+          then now() else ${orders.refundRequestedAt} end`,
+      }),
+    })
     .where(eq(orders.id, params.orderId))
     .returning()
 
@@ -430,6 +441,7 @@ export function parseStaffOrderCommand(
 export async function listOrdersForAction(
   farmId: string,
   action: Extract<OrderStaffAction, 'confirm' | 'dispatch' | 'deliver'>,
+  includeCustomerName = true,
 ): Promise<Array<{ id: string; label: string; reference: string }>> {
   const statusFilter =
     action === 'confirm' ? 'pending' : action === 'dispatch' ? 'confirmed' : 'dispatched'
@@ -450,7 +462,7 @@ export async function listOrdersForAction(
     return {
       id: row.id,
       reference,
-      label: `${reference} · ${row.customerName}`,
+      label: includeCustomerName ? `${reference} · ${row.customerName}` : reference,
     }
   })
 }
@@ -463,6 +475,7 @@ export async function tryHandleStaffOrderCommand(params: {
   actor: Actor
   text: string
   deliveryPhotoUrl?: string | null
+  orderPicker?: 'hidden' | 'redacted'
 }): Promise<{
   handled: boolean
   reply?: string
@@ -481,7 +494,10 @@ export async function tryHandleStaffOrderCommand(params: {
         reply: pickLocaleHelp(locale, 'cancel_needs_ref'),
       }
     }
-    const eligible = await listOrdersForAction(params.actor.farmId, action)
+    if (params.orderPicker === 'hidden') {
+      return { handled: true, reply: 'Enter the order reference to perform this action.' }
+    }
+    const eligible = await listOrdersForAction(params.actor.farmId, action, params.orderPicker !== 'redacted')
     if (!eligible.length) {
       return {
         handled: true,

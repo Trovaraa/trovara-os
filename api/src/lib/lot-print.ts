@@ -7,6 +7,7 @@ import { publicAppBaseUrl, publicLotPageUrl } from './public-app-url.js'
 import {
   redactCustomerDisplayName,
   renderBoxLabelHtml,
+  type TraceabilityOrderItem,
 } from './traceability-certificate.js'
 
 export { publicLotPageUrl }
@@ -126,7 +127,7 @@ export async function listRecentPrintableLots(farmId: string, limit = 8): Promis
 
 export async function buildBoxLabelHtml(
   lot: PrintableLot,
-  opts?: { autoPrint?: boolean },
+  opts?: { autoPrint?: boolean; orderItems?: readonly TraceabilityOrderItem[] },
 ): Promise<{ html: string; publicUrl: string; labelUrl: string }> {
   const publicUrl = publicLotPageUrl(lot.farmSlug, lot.publicToken)
   const labelUrl = publicLotLabelUrl(lot.farmSlug, lot.publicToken)
@@ -140,6 +141,7 @@ export async function buildBoxLabelHtml(
       farmName: lot.farmName,
       preparedForPublic: redactCustomerDisplayName(lot.customerName),
       orderReference: lot.orderId ? orderReference(lot.orderId) : null,
+      orderItems: opts?.orderItems,
     },
     { publicUrl, qrSvg, autoPrint: opts?.autoPrint },
   )

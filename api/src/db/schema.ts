@@ -1921,6 +1921,36 @@ export const shopDeliverySlots = pgTable(
   ],
 )
 
+// The area ID is stable within each farm, including when a configured area is disabled.
+export const shopDeliveryAreas = pgTable(
+  'shop_delivery_areas',
+  {
+    farmId: uuid('farm_id').references(() => farms.id, { onDelete: 'cascade' }).notNull(),
+    id: text('id').notNull(),
+    label: text('label').notNull(),
+    state: text('state'),
+    location: text('location'),
+    deliveryFeeKobo: integer('delivery_fee_kobo').notNull(),
+    slotCapacity: integer('slot_capacity').notNull(),
+    active: boolean('active').default(true).notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.farmId, t.id] }),
+    check('shop_delivery_areas_id_check', sql`${t.id} ~ '^[a-z0-9][a-z0-9-]{0,63}$'`),
+    check('shop_delivery_areas_label_check', sql`char_length(trim(${t.label})) between 1 and 100`),
+    check('shop_delivery_areas_geography_check', sql`
+      (${t.state} is null and ${t.location} is null)
+      or (${t.state} is not null and ${t.location} is not null
+        and char_length(trim(${t.state})) between 1 and 49
+        and char_length(trim(${t.location})) between 1 and 49
+        and ${t.label} = ${t.location} || ', ' || ${t.state})
+    `),
+    check('shop_delivery_areas_fee_check', sql`${t.deliveryFeeKobo} >= 0`),
+    check('shop_delivery_areas_capacity_check', sql`${t.slotCapacity} > 0`),
+  ],
+)
+
 export const orders = pgTable(
   'orders',
   {
@@ -1944,6 +1974,9 @@ export const orders = pgTable(
       onDelete: 'set null',
     }),
     deliveryDate: date('delivery_date'),
+    deliveryAreaId: text('delivery_area_id'),
+    deliveryAreaLabel: text('delivery_area_label'),
+    deliveryFeeKobo: integer('delivery_fee_kobo').default(0).notNull(),
     dispatchedAt: timestamp('dispatched_at', { withTimezone: true }),
     deliveredAt: timestamp('delivered_at', { withTimezone: true }),
     deliveryPhotoUrl: text('delivery_photo_url'),
@@ -1964,6 +1997,7 @@ export const orders = pgTable(
   (t) => [
     index('orders_farm_entity_idx').on(t.farmId, t.entityCode),
     check('orders_entity_code_check', sql`${t.entityCode} in ('001', '002')`),
+    check('orders_delivery_fee_nonnegative', sql`${t.deliveryFeeKobo} >= 0`),
   ],
 )
 
@@ -2028,6 +2062,22 @@ export const customerAccountSessions = pgTable('customer_account_sessions', {
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 })
+
+// A committed checkout can be reopened by its owner even after its quote expires.
+export const shopCheckoutAcceptances = pgTable(
+  'shop_checkout_acceptances',
+  {
+    orderId: uuid('order_id').primaryKey().references(() => orders.id, { onDelete: 'cascade' }),
+    farmId: uuid('farm_id').references(() => farms.id).notNull(),
+    accountId: uuid('account_id').references(() => customerAccounts.id).notNull(),
+    idempotencyKey: uuid('idempotency_key').notNull(),
+    requestHash: text('request_hash').notNull(),
+    recurrenceSaved: boolean('recurrence_saved').notNull(),
+  },
+  (t) => [
+    uniqueIndex('shop_checkout_acceptances_scope_uq').on(t.farmId, t.accountId, t.idempotencyKey),
+  ],
+)
 
 // The customer's unfinished website basket. It belongs to the account rather
 // than a browser or chat channel so a linked WhatsApp/Telegram contact can read
@@ -2227,6 +2277,22 @@ export const orderItems = pgTable('order_items', {
   lineTotalKobo: integer('line_total_kobo').default(0).notNull(),
 })
 
+export const orderDeliveryReports = pgTable(
+  'order_delivery_reports',
+  {
+    orderId: uuid('order_id').references(() => orders.id, { onDelete: 'cascade' }).notNull(),
+    side: text('side').$type<'dispatch' | 'customer'>().notNull(),
+    actorId: uuid('actor_id').notNull(),
+    recordedAt: timestamp('recorded_at', { withTimezone: true }).defaultNow().notNull(),
+    items: jsonb('items').$type<Array<{ orderItemId: string; quantity: number }>>().notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orderId, t.side] }),
+    check('order_delivery_reports_side_check', sql`${t.side} in ('dispatch', 'customer')`),
+    check('order_delivery_reports_items_check', sql`jsonb_typeof(${t.items}) = 'array'`),
+  ],
+)
+
 // A recurring basket is a saved proposal, never an automatic charge. Each due
 // basket must be reviewed and submitted through the normal checkout endpoint.
 export const customerRecurringOrders = pgTable(
@@ -2241,6 +2307,7 @@ export const customerRecurringOrders = pgTable(
     items: jsonb('items')
       .$type<Array<{ productId: string; quantity: number }>>()
       .notNull(),
+    familyBasketActive: boolean('family_basket_active').default(false).notNull(),
     deliverySlotId: uuid('delivery_slot_id').references(() => shopDeliverySlots.id, {
       onDelete: 'set null',
     }),
@@ -2273,6 +2340,7 @@ export const paymentAttempts = pgTable(
     provider: text('provider').default('paystack').notNull(),
     providerReference: text('provider_reference').notNull().unique(),
     accessCode: text('access_code'),
+    shopInitializationLeaseUntil: timestamp('shop_initialization_lease_until', { withTimezone: true }),
     amountKobo: integer('amount_kobo').notNull(),
     currency: text('currency').default('NGN').notNull(),
     // initializing | initiated | initialization_unknown | success | failed | abandoned

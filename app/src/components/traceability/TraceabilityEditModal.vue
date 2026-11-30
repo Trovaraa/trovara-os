@@ -2,6 +2,7 @@
 import { useI18n } from 'vue-i18n'
 import type { TraceabilityLot, TraceabilityPlotOption } from '@/components/traceability/types'
 import AccessibleDialog from '@/components/AccessibleDialog.vue'
+import TraceabilityOrderItems from '@/components/traceability/TraceabilityOrderItems.vue'
 
 const editProductName = defineModel<string>('editProductName', { required: true })
 const editQuantityKg = defineModel<number | ''>('editQuantityKg', { required: true })
@@ -36,31 +37,55 @@ const { t } = useI18n()
         Order {{ editing.orderReference }}
         <span v-if="editing.orderSource">({{ editing.orderSource }})</span>
       </p>
-      <input
-        v-model="editProductName"
-        type="text"
-        required
-        class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-        placeholder="Product"
-      />
-      <div class="grid grid-cols-2 gap-3">
-        <input
-          v-model.number="editQuantityKg"
-          type="number"
-          min="1"
-          step="1"
-          required
-          class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          placeholder="Quantity"
-        />
-        <select
-          v-model="editUnit"
-          class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-        >
-          <option value="kg">kg</option>
-          <option value="crates">crates</option>
-        </select>
+      <div v-if="editing.orderItems?.length" class="rounded-lg border border-slate-700 bg-slate-800/50 px-3 py-2.5">
+        <h4 class="text-sm font-semibold text-white">{{ t('trace.purchasedItems') }}</h4>
+        <TraceabilityOrderItems :items="editing.orderItems" class="mt-1" />
       </div>
+      <fieldset class="min-w-0 space-y-3">
+        <legend v-if="editing.orderItems?.length" class="pb-1 text-sm font-semibold text-white">
+          {{ t('trace.packingDetails') }}
+        </legend>
+        <label class="block">
+          <span :class="editing.orderItems?.length ? 'mb-1 block text-xs text-slate-400' : 'sr-only'">
+            {{ t('trace.productName') }}
+          </span>
+          <input
+            v-model="editProductName"
+            type="text"
+            required
+            class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+            :placeholder="t('trace.thProduct')"
+          />
+        </label>
+        <div class="grid grid-cols-2 gap-3">
+          <label>
+            <span :class="editing.orderItems?.length ? 'mb-1 block text-xs text-slate-400' : 'sr-only'">
+              {{ t('trace.thQuantity') }}
+            </span>
+            <input
+              v-model.number="editQuantityKg"
+              type="number"
+              min="1"
+              step="1"
+              required
+              class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+              :placeholder="t('trace.thQuantity')"
+            />
+          </label>
+          <label>
+            <span :class="editing.orderItems?.length ? 'mb-1 block text-xs text-slate-400' : 'sr-only'">
+              {{ t('products.unit') }}
+            </span>
+            <select
+              v-model="editUnit"
+              class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+            >
+              <option value="kg">kg</option>
+              <option value="crates">crates</option>
+            </select>
+          </label>
+        </div>
+      </fieldset>
       <select
         v-model="editPlotId"
         class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"

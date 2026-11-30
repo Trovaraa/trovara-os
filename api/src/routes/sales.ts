@@ -37,6 +37,7 @@ import {
   isPaystackConfigured,
   verifyTransaction,
 } from '../lib/paystack.js'
+import { resumeShopCheckoutPayment } from '../lib/shop-checkout-payment.js'
 import { renderInvoiceHtml, type InvoiceSnapshot } from '../lib/invoice-html.js'
 import { renderInvoicePdf } from '../lib/invoice-pdf.js'
 import {
@@ -46,6 +47,12 @@ import {
   toViewerLocaleMany,
 } from '../lib/content-locale.js'
 import { resolveStaffReplyLocale } from '../lib/reply-locale.js'
+import {
+  deliveryReportSchema,
+  deliveryVerificationsForOrders,
+  emptyDeliveryVerification,
+  recordDeliveryReport,
+} from '../lib/order-delivery-reports.js'
 
 const createOrderSchema = z.object({
   customerName: z.string().min(1).max(200),
@@ -240,6 +247,8 @@ const orderListSelect = {
   status: orders.status,
   paymentStatus: orders.paymentStatus,
   totalAmount: orders.totalAmount,
+  deliveryAreaLabel: orders.deliveryAreaLabel,
+  deliveryFeeKobo: orders.deliveryFeeKobo,
   currency: orders.currency,
   lotId: orders.lotId,
   lotCode: harvestLots.lotCode,
@@ -283,11 +292,13 @@ salesRoutes.get('/', async (c) => {
   // Attach line items (for bot orders; staff orders usually have none).
   // Prefer live catalogue name when productId still links — renames show immediately.
   const orderIds = rows.map((r) => r.id)
-  const itemsByOrder: Record<string, unknown[]> = {}
+  const deliveryVerifications = await deliveryVerificationsForOrders(orderIds)
+  const itemsByOrder: Record<string, { lineTotalKobo: number | null }[]> = {}
   if (orderIds.length) {
     const itemRows = await db
       .select({
         orderId: orderItems.orderId,
+        orderItemId: orderItems.id,
         productName: sql<string>`coalesce(${products.name}, ${orderItems.productName})`,
         unit: orderItems.unit,
         quantity: orderItems.quantity,
@@ -304,12 +315,17 @@ salesRoutes.get('/', async (c) => {
 
   const result = rows.map((r) => {
     const { invoiceId, ...rest } = r
+    const items = itemsByOrder[r.id] ?? []
     return redactOrderForRole(
       {
         ...rest,
+        checkoutTotalKobo: r.deliveryAreaLabel == null
+          ? null
+          : items.reduce((total, item) => total + (item.lineTotalKobo ?? 0), r.deliveryFeeKobo),
         hasInvoice: Boolean(invoiceId),
         reference: orderReference(r.id),
-        items: itemsByOrder[r.id] ?? [],
+        items,
+        deliveryVerification: deliveryVerifications.get(r.id) ?? emptyDeliveryVerification,
       },
       user,
     )
@@ -322,6 +338,29 @@ salesRoutes.get('/', async (c) => {
 
   return c.json({ orders: localized })
 })
+
+salesRoutes.post(
+  '/:id/delivery-handoff',
+  zValidator('param', z.object({ id: z.uuid() })),
+  zValidator('json', deliveryReportSchema),
+  async (c) => {
+    const user = c.get('user')
+    if (user.role === 'field_worker' || !hasPermission(user, 'orders.read') || !canManageOrders(user)) {
+      return c.json({ error: 'Forbidden' }, 403)
+    }
+
+    const result = await recordDeliveryReport({
+      orderId: c.req.valid('param').id,
+      farmId: user.farmId,
+      side: 'dispatch',
+      actorId: user.id,
+      items: c.req.valid('json').items,
+    })
+    c.header('Cache-Control', 'no-store')
+    if (result.error) return c.json({ error: result.error }, result.status)
+    return c.json({ deliveryVerification: result.deliveryVerification })
+  },
+)
 
 // Customer profile: identity (channel + handle) plus their full order history and
 // inquiry count for this farm. Powers the Sales drill-down for bot customers.
@@ -529,6 +568,23 @@ salesRoutes.post('/:id/resend-pay-link', async (c) => {
     return c.json({ error: 'Paystack is not configured' }, 501)
   }
 
+  if (existing.deliveryAreaId) {
+    const payment = await resumeShopCheckoutPayment(existing, true)
+    if (payment.state !== 'ready') {
+      return c.json({ error: 'No payable link is available for this order.', paymentState: payment.state }, 409)
+    }
+    const reference = payment.attempt.providerReference
+    await logAudit({
+      farmId: user.farmId,
+      userId: user.id,
+      action: 'update',
+      entityType: 'order',
+      entityId: orderId,
+      metadata: { action: 'resend_pay_link', reused: true, reference },
+    })
+    return c.json({ authorizationUrl: payment.authorizationUrl, reference, reused: true })
+  }
+
   const [initiated] = await db
     .select()
     .from(paymentAttempts)
@@ -615,6 +671,12 @@ salesRoutes.post('/:id/verify-payment', async (c) => {
   const verified = await verifyTransaction(attempt.providerReference)
   if (!verified.ok) return c.json({ error: verified.error }, 400)
 
+  if (
+    verified.data.reference !== attempt.providerReference ||
+    verified.data.amount !== attempt.amountKobo ||
+    verified.data.currency.toUpperCase() !== attempt.currency.toUpperCase()
+  ) return c.json({ error: 'Payment details do not match this order.' }, 409)
+
   if (verified.data.status !== 'success') {
     return c.json(
       {
@@ -629,7 +691,7 @@ salesRoutes.post('/:id/verify-payment', async (c) => {
 
   const applied = await applySuccessfulPayment({
     reference: verified.data.reference,
-    amountKobo: Math.round(verified.data.amount),
+    amountKobo: verified.data.amount,
     currency: verified.data.currency,
     raw: verified.data.raw,
   })
@@ -852,6 +914,11 @@ salesRoutes.patch('/:id', zValidator('json', updateOrderSchema), async (c) => {
 
   if (!existing) return c.json({ error: 'Not found' }, 404)
 
+  if (existing.deliveryAreaId && (
+    (body.totalAmount !== undefined && body.totalAmount !== existing.totalAmount) ||
+    (body.currency !== undefined && body.currency !== existing.currency)
+  )) return c.json({ error: 'The total and currency of a confirmed Shop checkout are fixed.' }, 409)
+
   // One lookup serves all three needs: the hint the author's text is normalized
   // with, the language the response is rendered in, and the actor locale the
   // status transition notifies staff in.
@@ -961,6 +1028,9 @@ salesRoutes.delete('/:id', async (c) => {
     .limit(1)
 
   if (!existing) return c.json({ error: 'Not found' }, 404)
+  if (existing.deliveryAreaId) {
+    return c.json({ error: 'Cancel this Shop checkout to keep its payment and order history.' }, 409)
+  }
 
   await db.delete(orders).where(eq(orders.id, orderId))
 

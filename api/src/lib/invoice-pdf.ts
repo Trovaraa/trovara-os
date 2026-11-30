@@ -84,6 +84,9 @@ export async function renderInvoicePdf(params: {
     }
 
     doc.moveDown(1)
+    if (snap.deliveryFeeKobo != null) {
+      doc.text(`Delivery fee ${formatNaira(snap.deliveryFeeKobo, currency)}`, { align: 'right' })
+    }
     doc
       .font('Times-Bold')
       .fontSize(12)

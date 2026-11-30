@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
-import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNull, or } from 'drizzle-orm'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { z } from 'zod'
 import { db } from '../db/index.js'
@@ -34,7 +34,27 @@ import {
   upsertCustomerContact,
 } from '../lib/customer-orders.js'
 import { orderReference } from '../lib/customer-cart.js'
-import { generateCsrfToken, setCsrfCookie } from '../lib/csrf.js'
+import {
+  customerDeliveryReceiptSchema,
+  deliveryVerificationsForOrders,
+  emptyDeliveryVerification,
+  recordDeliveryReport,
+} from '../lib/order-delivery-reports.js'
+import {
+  nextShopDeliveryWindow,
+  nextShopRecurringCheckout,
+  shopDeliveryWindowOn,
+  SHOP_DELIVERY_TIME_ZONE,
+} from '../lib/shop-delivery-windows.js'
+import {
+  publicShopCheckoutPilot,
+  quoteShopCheckout,
+  readShopCheckoutPilot,
+  shopCheckoutSelectionSchema,
+  shopProductsForBasket,
+} from '../lib/shop-checkout-quote.js'
+import { createShopCheckout, resumeShopCheckout } from '../lib/shop-checkout.js'
+import { generateCsrfToken, setCsrfCookie, SHOP_CSRF_COOKIE } from '../lib/csrf.js'
 import { publicLotPageUrl, shopResetPasswordUrl, shopVerifyEmailUrl } from '../lib/public-app-url.js'
 import {
   claimCreditInvitation,
@@ -78,37 +98,40 @@ const registerSchema = credentialsSchema.extend({
   phone: z.string().trim().min(7).max(30).optional(),
 })
 
+const basketItemsSchema = z.array(
+  z.object({
+    productId: z.string().uuid(),
+    quantity: z.number().int().min(1).max(100),
+  }),
+).max(20)
+
+type BasketItem = z.infer<typeof basketItemsSchema>[number]
+
+function hasDistinctProducts(items: BasketItem[]) {
+  return new Set(items.map(({ productId }) => productId)).size === items.length
+}
+
 const orderSchema = z.object({
-  items: z
-    .array(
-      z.object({
-        productId: z.string().uuid(),
-        quantity: z.number().int().min(1).max(100),
-      }),
-    )
-    .min(1)
-    .max(20),
+  items: basketItemsSchema.min(1).refine(hasDistinctProducts, 'A product can appear only once in a basket.'),
+  familyBasketActive: z.boolean().optional(),
   address: z.string().trim().min(5).max(500),
   phone: z.string().trim().min(7).max(30).optional(),
   deliverySlotId: z.string().uuid().optional(),
   deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   recurrenceFrequency: z.enum(['weekly', 'fortnightly', 'monthly']).optional(),
   recurringOrderId: z.string().uuid().optional(),
+  deliveryAreaId: shopCheckoutSelectionSchema.shape.deliveryAreaId.optional(),
+  quoteVersion: z.string().min(1).max(512).optional(),
+  idempotencyKey: z.string().uuid().optional(),
 })
 
 const draftBasketSchema = z.object({
-  items: z
-    .array(
-      z.object({
-        productId: z.string().uuid(),
-        quantity: z.number().int().min(1).max(100),
-      }),
-    )
-    .max(20)
-    .refine(
-      (items) => new Set(items.map((item) => item.productId)).size === items.length,
-      'A product can appear only once in a basket.',
-    ),
+  items: basketItemsSchema.refine(hasDistinctProducts, 'A product can appear only once in a basket.'),
+  familyBasketActive: z.boolean().default(false),
+})
+
+const checkoutQuoteSchema = shopCheckoutSelectionSchema.extend({
+  items: basketItemsSchema.min(1).refine(hasDistinctProducts, 'A product can appear only once in a basket.'),
   familyBasketActive: z.boolean().default(false),
 })
 
@@ -189,18 +212,13 @@ function emailSendFailed(c: { json: (body: unknown, status?: number) => Response
   return c.json({ error: EMAIL_SEND_FAILED_MSG }, 503)
 }
 
-function nextRecurringCheckout(date: Date, frequency: 'weekly' | 'fortnightly' | 'monthly') {
-  const next = new Date(date)
-  if (frequency === 'weekly') next.setUTCDate(next.getUTCDate() + 7)
-  else if (frequency === 'fortnightly') next.setUTCDate(next.getUTCDate() + 14)
-  else next.setUTCMonth(next.getUTCMonth() + 1)
-  return next
-}
-
 
 customerShopRoutes.get('/session', async (c) => {
-  const csrfToken = generateCsrfToken()
-  setCsrfCookie(c, csrfToken)
+  const existingToken = getCookie(c, SHOP_CSRF_COOKIE)
+  const csrfToken = existingToken && /^[A-Za-z0-9_-]{43}$/.test(existingToken)
+    ? existingToken : generateCsrfToken()
+  if (csrfToken !== existingToken) setCsrfCookie(c, csrfToken)
+  c.header('Cache-Control', 'no-store')
   const account = await currentCustomer(c)
   return c.json({ csrfToken, account })
 })
@@ -269,11 +287,15 @@ customerShopRoutes.get('/catalog', async (c) => {
       category: products.category,
       provenance: products.provenance,
       familyBasketQuantity: products.familyBasketQuantity,
+      active: products.active,
     })
     .from(products)
-    .where(and(eq(products.farmId, farm.id), eq(products.active, true)))
+    .where(and(
+      eq(products.farmId, farm.id),
+      or(eq(products.active, true), gt(products.familyBasketQuantity, 0)),
+    ))
     .orderBy(asc(products.sortOrder), asc(products.name))
-  const deliverySlots = await db
+  const activeSlots = await db
     .select({
       id: shopDeliverySlots.id,
       label: shopDeliverySlots.label,
@@ -285,8 +307,47 @@ customerShopRoutes.get('/catalog', async (c) => {
     .from(shopDeliverySlots)
     .where(and(eq(shopDeliverySlots.farmId, farm.id), eq(shopDeliverySlots.active, true)))
     .orderBy(asc(shopDeliverySlots.sortOrder), asc(shopDeliverySlots.dayOfWeek))
-  return c.json({ farm, products: rows, deliverySlots })
+  const now = new Date()
+  const deliverySlots = activeSlots.map((slot) => {
+    const next = nextShopDeliveryWindow(slot, now)
+    return {
+      ...slot,
+      nextDeliveryDate: next?.deliveryDate ?? null,
+      nextOrderCutoffAt: next?.orderCutoffAt.toISOString() ?? null,
+    }
+  })
+  const familyBasketProducts = rows.filter((product) => product.familyBasketQuantity > 0)
+  c.header('Cache-Control', 'no-store')
+  return c.json({
+    farm,
+    products: rows.flatMap(({ active, ...product }) => active ? [product] : []),
+    familyBasketAvailable: familyBasketProducts.length > 0 && familyBasketProducts.every((product) => product.active),
+    deliverySlots,
+    deliveryTimeZone: SHOP_DELIVERY_TIME_ZONE,
+    checkoutPilot: await publicShopCheckoutPilot(farm.id),
+  })
 })
+
+customerShopRoutes.post(
+  '/checkout/quote',
+  async (c, next) => {
+    if (!(await currentCustomer(c))) return c.json({ error: 'Sign in required.' }, 401)
+    await next()
+  },
+  zValidator('json', checkoutQuoteSchema),
+  async (c) => {
+    const account = await currentCustomer(c)
+    if (!account) return c.json({ error: 'Sign in required.' }, 401)
+    const result = await quoteShopCheckout({
+      ...c.req.valid('json'),
+      accountId: account.id,
+      farmId: account.farmId,
+    })
+    c.header('Cache-Control', 'no-store')
+    if (result.issue) return c.json(result.issue, result.status)
+    return c.json({ quote: result.quote })
+  },
+)
 
 customerShopRoutes.post('/register', zValidator('json', registerSchema), async (c) => {
   const farm = await resolveCustomerFarm()
@@ -716,27 +777,16 @@ customerShopRoutes.put(
     const account = await currentCustomer(c)
     if (!account) return c.json({ error: 'Sign in required.' }, 401)
     const body = c.req.valid('json')
-    const ids = body.items.map((item) => item.productId)
-    if (ids.length) {
-      const activeProducts = await db
-        .select({ id: products.id })
-        .from(products)
-        .where(
-          and(
-            eq(products.farmId, account.farmId),
-            eq(products.active, true),
-            inArray(products.id, ids),
-          ),
-        )
-      if (activeProducts.length !== ids.length) {
-        return c.json({ error: 'One or more products are unavailable.' }, 400)
-      }
+    const familyBasketActive = body.familyBasketActive && body.items.length > 0
+    if (body.items.length) {
+      const selection = await shopProductsForBasket(account.farmId, body.items, familyBasketActive)
+      if (selection.issue) return c.json(selection.issue, 400)
     }
     const basket = await saveCustomerDraftBasket({
       accountId: account.id,
       farmId: account.farmId,
       items: body.items,
-      familyBasketActive: body.familyBasketActive && body.items.length > 0,
+      familyBasketActive,
     })
     return c.json({ basket })
   },
@@ -750,6 +800,7 @@ customerShopRoutes.get('/recurring-orders', async (c) => {
       id: customerRecurringOrders.id,
       frequency: customerRecurringOrders.frequency,
       items: customerRecurringOrders.items,
+      familyBasketActive: customerRecurringOrders.familyBasketActive,
       deliverySlotId: customerRecurringOrders.deliverySlotId,
       address: customerRecurringOrders.address,
       phone: customerRecurringOrders.phone,
@@ -797,7 +848,7 @@ customerShopRoutes.get('/orders', async (c) => {
   const contacts = await db
     .select({ id: customerContacts.id })
     .from(customerContacts)
-    .where(eq(customerContacts.customerAccountId, account.id))
+    .where(and(eq(customerContacts.customerAccountId, account.id), eq(customerContacts.farmId, account.farmId)))
   const contactIds = contacts.map((row) => row.id)
   if (!contactIds.length) return c.json({ orders: [] })
 
@@ -807,6 +858,8 @@ customerShopRoutes.get('/orders', async (c) => {
       status: orders.status,
       paymentStatus: orders.paymentStatus,
       totalAmount: orders.totalAmount,
+      deliveryAreaLabel: orders.deliveryAreaLabel,
+      deliveryFeeKobo: orders.deliveryFeeKobo,
       currency: orders.currency,
       source: orders.source,
       createdAt: orders.createdAt,
@@ -827,14 +880,17 @@ customerShopRoutes.get('/orders', async (c) => {
     .orderBy(desc(orders.createdAt))
 
   const ids = rows.map((row) => row.id)
+  const deliveryVerifications = await deliveryVerificationsForOrders(ids, 'customer')
   const items = ids.length
     ? await db
         .select({
           orderId: orderItems.orderId,
+          orderItemId: orderItems.id,
           productId: orderItems.productId,
           productName: orderItems.productName,
           quantity: orderItems.quantity,
           unit: orderItems.unit,
+          lineTotalKobo: orderItems.lineTotalKobo,
           provenance: products.provenance,
         })
         .from(orderItems)
@@ -843,17 +899,65 @@ customerShopRoutes.get('/orders', async (c) => {
     : []
 
   return c.json({
-    orders: rows.map((row) => ({
-      ...row,
-      reference: orderReference(row.id),
-      items: items.filter((item) => item.orderId === row.id),
-      traceabilityUrl:
-        row.publicToken && row.farmSlug
-          ? publicLotPageUrl(row.farmSlug, row.publicToken)
-          : null,
-    })),
+    orders: rows.map((row) => {
+      const lines = items.filter((item) => item.orderId === row.id)
+      return {
+        ...row,
+        reference: orderReference(row.id),
+        checkoutTotalKobo: row.deliveryAreaLabel == null
+          ? null
+          : lines.reduce((total, item) => total + (item.lineTotalKobo ?? 0), row.deliveryFeeKobo),
+        items: lines,
+        deliveryVerification: deliveryVerifications.get(row.id) ?? emptyDeliveryVerification,
+        traceabilityUrl: row.publicToken && row.farmSlug ? publicLotPageUrl(row.farmSlug, row.publicToken) : null,
+      }
+    }),
   })
 })
+
+customerShopRoutes.post(
+  '/orders/:id/delivery-receipt',
+  async (c, next) => {
+    if (!(await currentCustomer(c))) return c.json({ error: 'Sign in required.' }, 401)
+    await next()
+  },
+  zValidator('param', z.object({ id: z.uuid() })),
+  zValidator('json', customerDeliveryReceiptSchema),
+  async (c) => {
+    const account = await currentCustomer(c)
+    if (!account) return c.json({ error: 'Sign in required.' }, 401)
+    const result = await recordDeliveryReport({
+      orderId: c.req.valid('param').id,
+      farmId: account.farmId,
+      side: 'customer',
+      actorId: account.id,
+      ...c.req.valid('json'),
+    })
+    c.header('Cache-Control', 'no-store')
+    if (result.error) return c.json({ error: result.error }, result.status)
+    return c.json({ deliveryVerification: result.deliveryVerification })
+  },
+)
+
+customerShopRoutes.post(
+  '/orders/resume',
+  async (c, next) => {
+    if (!(await currentCustomer(c))) return c.json({ error: 'Sign in required.' }, 401)
+    await next()
+  },
+  zValidator('json', z.union([
+    z.strictObject({ idempotencyKey: z.string().uuid() }),
+    z.strictObject({ orderId: z.string().uuid() }),
+  ])),
+  async (c) => {
+    const account = await currentCustomer(c)
+    if (!account) return c.json({ error: 'Sign in required.' }, 401)
+    c.header('Cache-Control', 'no-store')
+    const result = await resumeShopCheckout(account, c.req.valid('json'))
+    if (!result) return c.json({ code: 'checkout_not_found', error: 'This checkout has no saved order yet.' }, 404)
+    return c.json(result)
+  },
+)
 
 customerShopRoutes.post(
   '/orders',
@@ -884,28 +988,28 @@ customerShopRoutes.post(
     }
 
     const body = c.req.valid('json')
-    const ids = [...new Set(body.items.map((item) => item.productId))]
-    const catalog = await db
-      .select({
-        id: products.id,
-        name: products.name,
-        unit: products.unit,
-        priceKobo: products.priceKobo,
-        currency: products.currency,
-        provenance: products.provenance,
+    if (body.quoteVersion || body.idempotencyKey || body.deliveryAreaId) {
+      c.header('Cache-Control', 'no-store')
+      const selection = shopCheckoutSelectionSchema.safeParse(body)
+      if (!selection.success || !body.quoteVersion || !body.idempotencyKey) {
+        return c.json({ code: 'checkout_quote_required', error: 'Review your online checkout quote before placing an order.' }, 409)
+      }
+      const placed = await createShopCheckout(account, {
+        ...body,
+        ...selection.data,
+        quoteVersion: body.quoteVersion,
+        idempotencyKey: body.idempotencyKey,
       })
-      .from(products)
-      .where(
-        and(
-          eq(products.farmId, account.farmId),
-          eq(products.active, true),
-          inArray(products.id, ids),
-        ),
-      )
-    if (catalog.length !== ids.length) {
-      return c.json({ error: 'One or more products are unavailable.' }, 400)
+      if ('issue' in placed) return c.json(placed.issue, placed.status)
+      return c.json(placed.result, placed.status)
     }
-
+    const pilot = readShopCheckoutPilot(account.farmId)
+    if (pilot.status === 'unavailable') {
+      return c.json({ code: 'checkout_unavailable', error: 'Online checkout is unavailable right now.' }, 503)
+    }
+    if (pilot.status === 'ready') {
+      return c.json({ code: 'checkout_quote_required', error: 'Review your online checkout quote before placing an order.' }, 409)
+    }
     const activeSlots = await db
       .select()
       .from(shopDeliverySlots)
@@ -917,25 +1021,22 @@ customerShopRoutes.post(
       )
     let selectedSlot: (typeof activeSlots)[number] | undefined
     let deliveryDate: Date | undefined
-    if (activeSlots.length) {
+    if (activeSlots.length || body.deliverySlotId) {
       if (!body.deliverySlotId || !body.deliveryDate) {
-        return c.json({ error: 'Choose an available delivery day before checkout.' }, 400)
+        return c.json({ code: 'delivery_window_changed', error: 'Choose an available delivery day before checkout.' }, 400)
       }
       selectedSlot = activeSlots.find((slot) => slot.id === body.deliverySlotId)
-      if (!selectedSlot) return c.json({ error: 'That delivery window is no longer available.' }, 400)
-      const [year, month, day] = body.deliveryDate.split('-').map(Number)
-      const [hour, minute] = selectedSlot.startTime.split(':').map(Number)
-      deliveryDate = new Date(Date.UTC(year, month - 1, day, hour, minute))
-      if (
-        Number.isNaN(deliveryDate.getTime()) ||
-        deliveryDate.getUTCDay() !== selectedSlot.dayOfWeek ||
-        deliveryDate.toISOString().slice(0, 10) !== body.deliveryDate
-      ) {
-        return c.json({ error: 'The selected date does not match that delivery day.' }, 400)
+      if (!selectedSlot) {
+        return c.json({ code: 'delivery_window_changed', error: 'That delivery window is no longer available.' }, 400)
       }
-      if (deliveryDate.getTime() - Date.now() < selectedSlot.cutoffHours * 60 * 60 * 1000) {
-        return c.json({ error: 'The ordering cutoff for that delivery date has passed.' }, 400)
+      const delivery = shopDeliveryWindowOn(selectedSlot, body.deliveryDate)
+      if (!delivery) {
+        return c.json({ code: 'delivery_window_changed', error: 'The selected date does not match that delivery day.' }, 400)
       }
+      if (Date.now() > delivery.orderCutoffAt.getTime()) {
+        return c.json({ code: 'delivery_window_changed', error: 'The ordering cutoff for that delivery date has passed.' }, 400)
+      }
+      deliveryDate = delivery.startsAt
     }
 
     let recurringPlan: typeof customerRecurringOrders.$inferSelect | undefined
@@ -955,6 +1056,13 @@ customerShopRoutes.post(
       if (!row) return c.json({ error: 'That recurring basket is no longer active.' }, 400)
       recurringPlan = row
     }
+
+    // An old client can omit the flag. Recover it from the saved draft only for a new order.
+    const familyBasketActive = recurringPlan
+      ? recurringPlan.familyBasketActive || body.familyBasketActive === true
+      : body.familyBasketActive ?? (await getCustomerDraftBasket(account.id, account.farmId)).familyBasketActive
+    const selection = await shopProductsForBasket(account.farmId, body.items, familyBasketActive)
+    if (selection.issue) return c.json(selection.issue, 400)
 
     const contact = await upsertCustomerContact(
       account.farmId,
@@ -976,8 +1084,12 @@ customerShopRoutes.post(
         phone: body.phone || account.phone || undefined,
         address: body.address,
       },
-      catalog: catalog.map((product) => ({
-        ...product,
+      catalog: selection.catalog.map((product) => ({
+        id: product.id,
+        name: product.name,
+        unit: product.unit,
+        priceKobo: product.priceKobo,
+        currency: product.currency,
         provenance: product.provenance as 'trovara_grown' | 'trovara_sourced',
       })),
     })
@@ -995,15 +1107,17 @@ customerShopRoutes.post(
     const frequency = recurringPlan?.frequency ?? body.recurrenceFrequency
     if (frequency) {
       const baseDate = deliveryDate ?? new Date()
-      const nextCheckoutAt = nextRecurringCheckout(
+      const nextCheckoutAt = nextShopRecurringCheckout(
         baseDate,
         frequency as 'weekly' | 'fortnightly' | 'monthly',
+        deliveryDate ? SHOP_DELIVERY_TIME_ZONE : 'UTC',
       )
       if (recurringPlan) {
         await db
           .update(customerRecurringOrders)
           .set({
             items: body.items,
+            familyBasketActive,
             deliverySlotId: selectedSlot?.id ?? null,
             address: body.address,
             phone: body.phone || account.phone || null,
@@ -1018,6 +1132,7 @@ customerShopRoutes.post(
           accountId: account.id,
           frequency,
           items: body.items,
+          familyBasketActive,
           deliverySlotId: selectedSlot?.id ?? null,
           address: body.address,
           phone: body.phone || account.phone || null,

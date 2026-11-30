@@ -208,6 +208,20 @@ describe('direct note commands', () => {
 })
 
 describe('transitionTaskFromCallback', () => {
+  it('blocks old task buttons after the base supervisor loses the effective grant', async () => {
+    taskRows.push(task({ status: 'awaiting_approval', assignedToId: 'user-1' }))
+    const restricted = { ...supervisor, farmRoleId: 'custom-role', permissions: [] }
+    await transitionTaskFromCallback({
+      actor: restricted, taskId: TASK_ID, action: 'approve',
+    })
+    expect(taskUpdates).toHaveLength(0)
+
+    await transitionTaskFromCallback({
+      actor: { ...restricted, permissions: ['tasks.approve'] }, taskId: TASK_ID, action: 'approve',
+    })
+    expect(taskUpdates[0]).toMatchObject({ status: 'completed' })
+  })
+
   it('marks the task pending for an untranslated rejection reason', async () => {
     taskRows.push(task({ status: 'awaiting_approval', assignedToId: 'user-1' }))
 

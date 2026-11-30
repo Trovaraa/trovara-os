@@ -1,9 +1,10 @@
-import { and, asc, desc, eq, isNull } from 'drizzle-orm'
+import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm'
 import { db } from '../db/index.js'
 import { aiConversations, aiMessages } from '../db/schema.js'
 import type { SessionUser } from './session.js'
 import { deleteEvidenceByUrl } from './evidence-store.js'
 import { sanitizeForLlm } from './sanitize-input.js'
+import { assistantHistoryScope } from './assistant-history-scope.js'
 
 const MAX_MESSAGES = 100
 const MAX_CONTEXT_MESSAGES = 12
@@ -40,13 +41,16 @@ function summary(row: typeof aiConversations.$inferSelect): AiConversationSummar
 }
 
 function message(row: typeof aiMessages.$inferSelect): AiConversationMessage {
+  const metadata = { ...row.metadata }
+  delete metadata.assistantHistoryScope
+  delete metadata.assistantFeedbackScope
   return {
     id: row.id,
     role: row.role === 'assistant' ? 'assistant' : 'user',
     content: row.content,
     attachmentUrl: row.attachmentUrl,
     model: row.model,
-    metadata: (row.metadata as Record<string, unknown> | null) ?? null,
+    metadata: Object.keys(metadata).length ? metadata : null,
     feedbackRating:
       row.feedbackRating === 'up' || row.feedbackRating === 'down'
         ? row.feedbackRating
@@ -151,7 +155,7 @@ export async function appendAiMessage(input: {
         content: input.content.slice(0, 12_000),
         attachmentUrl: input.attachmentUrl ?? null,
         model: input.model ?? null,
-        metadata: input.metadata,
+        metadata: { ...input.metadata, assistantHistoryScope: assistantHistoryScope(input.user) },
       })
       .returning()
 
@@ -211,12 +215,15 @@ export async function recordAiMessageFeedback(input: {
 }) {
   const note =
     input.rating === 'down' ? input.note?.trim().slice(0, 500) || null : null
+  const feedbackScope = note ? assistantHistoryScope(input.user) : null
   const [row] = await db
     .update(aiMessages)
     .set({
       feedbackRating: input.rating,
       feedbackNote: note,
       feedbackAt: input.rating ? new Date() : null,
+      metadata: sql`coalesce(${aiMessages.metadata}, '{}'::jsonb)
+        || jsonb_build_object('assistantFeedbackScope', ${feedbackScope}::text)`,
     })
     .where(
       and(
@@ -232,12 +239,15 @@ export async function recordAiMessageFeedback(input: {
 
 /** History for the model, excluding the latest user turn supplied separately. */
 export async function loadAiConversationContext(user: SessionUser, conversationId: string) {
+  const scope = assistantHistoryScope(user)
+  if (!scope) return []
   const rows = await db
     .select({
       role: aiMessages.role,
       content: aiMessages.content,
       feedbackRating: aiMessages.feedbackRating,
-      feedbackNote: aiMessages.feedbackNote,
+      feedbackNote: sql<string | null>`case when ${aiMessages.metadata}->>'assistantFeedbackScope' = ${scope}
+        then ${aiMessages.feedbackNote} else null end`,
     })
     .from(aiMessages)
     .where(
@@ -245,6 +255,7 @@ export async function loadAiConversationContext(user: SessionUser, conversationI
         eq(aiMessages.conversationId, conversationId),
         eq(aiMessages.farmId, user.farmId),
         eq(aiMessages.userId, user.id),
+        sql`${aiMessages.metadata}->>'assistantHistoryScope' = ${scope}`,
       ),
     )
     .orderBy(desc(aiMessages.createdAt))

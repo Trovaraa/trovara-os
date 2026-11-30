@@ -347,6 +347,34 @@ describe('POST /traceability - canonical English on write', () => {
 })
 
 describe('GET /traceability - viewer locale on read', () => {
+  it('batches purchased items across lots and preserves standalone lot details', async () => {
+    queueSelect('harvest_lots', [
+      lotRow({ orderId: 'order-1', productName: 'Plantain +1 more' }),
+      lotRow({ id: 'lot-2', orderId: 'order-2' }),
+      lotRow({ id: 'lot-3', orderId: 'order-1' }),
+      lotRow({ id: 'lot-4' }),
+    ])
+    queueSelect('users', [{ preferredLocale: 'en' }])
+    queueSelect('order_items', [
+      { orderId: 'order-1', name: 'Plantain', quantity: 2, unit: 'kg' },
+      { orderId: 'order-2', name: 'Spinach', quantity: 1, unit: 'bunch' },
+      { orderId: 'order-1', name: 'Tomato', quantity: 3, unit: 'crates' },
+    ])
+
+    const res = await (await app()).request('/traceability')
+    expect(res.status).toBe(200)
+    const { lots } = await res.json() as { lots: Row[] }
+    const firstOrder = [
+      { name: 'Plantain', quantity: 2, unit: 'kg' },
+      { name: 'Tomato', quantity: 3, unit: 'crates' },
+    ]
+    expect(lots.map(lot => lot.orderItems)).toEqual([
+      firstOrder, [{ name: 'Spinach', quantity: 1, unit: 'bunch' }], firstOrder, [],
+    ])
+    expect(lots[3]).toMatchObject({ productName: 'Plantain', quantityKg: 24, unit: 'crates' })
+    expect(selectLog.filter((table) => table === 'order_items')).toHaveLength(1)
+  })
+
   it('translates both note columns for a French viewer in one batched call', async () => {
     queueSelect('harvest_lots', [
       lotRow(),

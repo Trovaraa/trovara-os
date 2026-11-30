@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import QRCode from 'qrcode'
-import { and, asc, desc, eq, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { db } from '../db/index.js'
 import {
@@ -11,6 +11,7 @@ import {
   farmEvents,
   farms,
   harvestLots,
+  orderItems,
   orders,
   plots,
   products,
@@ -41,6 +42,7 @@ import { applyHarvestStockInForLot } from '../lib/inventory-stock.js'
 import {
   escapeHtml,
   renderTraceabilityCertificateHtml,
+  type TraceabilityOrderItem,
 } from '../lib/traceability-certificate.js'
 import { toCanonicalEnglish, toViewerLocaleMany } from '../lib/content-locale.js'
 import { publicLotPageUrl as publicLotUrl } from '../lib/public-app-url.js'
@@ -219,6 +221,31 @@ function requireTraceArtifactAccess(user: SessionUser): SessionUser | null {
   return canAssignTasks(user) || canAccessFinance(user) ? user : null
 }
 
+async function readPurchasedItems(farmId: string, orderIds: string[]) {
+  const byOrder = new Map<string, TraceabilityOrderItem[]>()
+  if (orderIds.length === 0) return byOrder
+
+  // Use the recorded purchase lines so later catalogue edits cannot rewrite a lot's order contents.
+  const lines = await db
+    .select({
+      orderId: orderItems.orderId,
+      name: orderItems.productName,
+      quantity: orderItems.quantity,
+      unit: orderItems.unit,
+    })
+    .from(orderItems)
+    .innerJoin(orders, eq(orderItems.orderId, orders.id))
+    .where(and(eq(orders.farmId, farmId), inArray(orderItems.orderId, orderIds)))
+    .orderBy(asc(orderItems.productName), asc(orderItems.id))
+
+  for (const { orderId, ...item } of lines) {
+    const items = byOrder.get(orderId)
+    if (items) items.push(item)
+    else byOrder.set(orderId, [item])
+  }
+  return byOrder
+}
+
 traceabilityRoutes.get('/', async (c) => {
   // Visible to all staff so supervisors/workers can see reports + statuses.
   const user = c.get('user')
@@ -266,13 +293,19 @@ traceabilityRoutes.get('/', async (c) => {
 
   // `authorLocaleForUser` is null for the default 'en' preference, which is exactly
   // what a read wants: the localizer short-circuits on it.
-  const viewerLocale = await authorLocaleForUser(user.id)
+  const orderIds = [...new Set(rows.flatMap((row) => row.orderId ? [row.orderId] : []))]
+  const [viewerLocale, purchasedItems] = await Promise.all([
+    authorLocaleForUser(user.id),
+    readPurchasedItems(user.farmId, orderIds),
+  ])
   const localized = await localizeRows(rows, LOT_TEXT_FIELDS, user.farmId, viewerLocale)
 
+  c.header('Cache-Control', 'private, no-store')
   return c.json({
     lots: localized.map((row) => ({
       ...row,
       orderReference: row.orderId ? orderReference(row.orderId) : null,
+      orderItems: row.orderId ? purchasedItems.get(row.orderId) ?? [] : [],
     })),
   })
 })
@@ -516,9 +549,14 @@ traceabilityRoutes.get('/:id/label.html', async (c) => {
   const lot = await findPrintableLotById(user.farmId, c.req.param('id'))
   if (!lot) return c.json({ error: 'Not found' }, 404)
 
+  const purchasedItems = lot.orderId
+    ? (await readPurchasedItems(user.farmId, [lot.orderId])).get(lot.orderId)
+    : undefined
   const { html } = await buildBoxLabelHtml(lot, {
     autoPrint: c.req.query('autoprint') === '1',
+    orderItems: purchasedItems,
   })
+  c.header('Cache-Control', 'private, no-store')
   c.header('Content-Type', 'text/html; charset=utf-8')
   c.header('Content-Disposition', `inline; filename="trovara-label-${lot.lotCode}.html"`)
   return c.body(html)

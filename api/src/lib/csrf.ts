@@ -9,7 +9,7 @@ export const CSRF_COOKIE = 'trovara_csrf'
 export const SHOP_CSRF_COOKIE = 'trovara_shop_csrf'
 export const CSRF_HEADER = 'X-CSRF-Token'
 
-const MUTATING_METHODS = new Set(['POST', 'PATCH', 'DELETE'])
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 /** Keep in sync with CUSTOMER_SESSION_COOKIE in customer-accounts.ts */
 const CUSTOMER_SESSION_COOKIE = 'trovara_customer_session'
@@ -17,6 +17,9 @@ const CUSTOMER_SESSION_COOKIE = 'trovara_customer_session'
 /** Shop mutations that require a customer session; guests should get 401, not CSRF 403. */
 const CUSTOMER_SESSION_MUTATION_PATHS = new Set([
   '/shop/orders',
+  '/shop/orders/resume',
+  '/shop/checkout/quote',
+  '/shop/basket',
   '/shop/logout',
   '/shop/link-code',
 ])
@@ -125,7 +128,7 @@ export async function csrfMiddleware(c: Context, next: Next) {
 
   // Unauthenticated shop mutations: defer to the route (401) instead of CSRF 403.
   if (
-    CUSTOMER_SESSION_MUTATION_PATHS.has(c.req.path) &&
+    (CUSTOMER_SESSION_MUTATION_PATHS.has(c.req.path) || /^\/shop\/orders\/[^/]+\/delivery-receipt$/.test(c.req.path)) &&
     !getCookie(c, CUSTOMER_SESSION_COOKIE)
   ) {
     await next()

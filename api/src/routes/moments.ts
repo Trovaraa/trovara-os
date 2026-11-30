@@ -112,7 +112,9 @@ async function notifyMomentSubmission(moment: MomentSubmission): Promise<void> {
           ne(users.email, getBreakGlassEmail()),
         ),
       ),
-    notifyRolesTelegram(moment.farmId, ['owner', 'supervisor'], 'New Moments upload awaiting review.'),
+    notifyRolesTelegram(moment.farmId, ['owner', 'supervisor'], 'New Moments upload awaiting review.', {
+      recipientPermission: 'moments.manage',
+    }),
   ])
 
   const subject = 'New Moments submission awaiting review'

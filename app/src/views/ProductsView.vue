@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import AccessibleDialog from '@/components/AccessibleDialog.vue'
 import AppLayout from '@/components/AppLayout.vue'
 import CollapsibleSection from '@/components/CollapsibleSection.vue'
+import FamilyBasketSettings from '@/components/FamilyBasketSettings.vue'
+import ShopDeliverySettings from '@/components/ShopDeliverySettings.vue'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth'
 
 const { t } = useI18n()
 const auth = useAuthStore()
+const canManage = computed(() => auth.hasPermission('products.manage'))
 const canRemove = computed(() => auth.hasPermission('products.delete'))
 
 type Product = {
@@ -38,22 +42,10 @@ type InventoryOption = {
   productId?: string | null
 }
 
-type DeliverySlot = {
-  id: string
-  label: string
-  dayOfWeek: number
-  startTime: string
-  endTime: string
-  cutoffHours: number
-  active: boolean
-  sortOrder: number
-}
-
 const UNIT_OPTIONS = ['kg', 'tonne', 'crate', 'tray', 'bag', 'bunch', 'piece', 'pack', 'bird', 'litre', 'unit']
 
 const products = ref<Product[]>([])
 const inventoryOptions = ref<InventoryOption[]>([])
-const deliverySlots = ref<DeliverySlot[]>([])
 const loading = ref(true)
 const error = ref<string | null>(null)
 
@@ -77,14 +69,10 @@ const editCategory = ref('fresh_from_trovara')
 const editFamilyBasketQuantity = ref(0)
 const editInventoryItemId = ref('')
 const savingEdit = ref(false)
-const newDelivery = reactive({
-  label: '',
-  dayOfWeek: 6,
-  startTime: '09:00',
-  endTime: '13:00',
-  cutoffHours: 24,
-})
-const savingDelivery = ref(false)
+const editError = ref<string | null>(null)
+const savingBasket = ref(false)
+const removing = ref(false)
+const productWriteBusy = computed(() => creating.value || savingEdit.value || savingBasket.value || removing.value)
 
 function nairaToKobo(naira: number | ''): number {
   if (naira === '' || Number.isNaN(Number(naira))) return 0
@@ -102,14 +90,12 @@ async function load() {
   loading.value = true
   error.value = null
   try {
-    const [productData, inventoryData, deliveryData] = await Promise.all([
+    const [productData, inventoryData] = await Promise.all([
       api<{ products: Product[] }>('/api/products'),
       api<{ items: InventoryOption[] }>('/api/inventory'),
-      api<{ deliverySlots: DeliverySlot[] }>('/api/products/delivery-slots'),
     ])
     products.value = productData.products
     inventoryOptions.value = inventoryData.items ?? []
-    deliverySlots.value = deliveryData.deliverySlots ?? []
   } catch (e) {
     error.value = e instanceof Error ? e.message : t('products.loadFailed')
   } finally {
@@ -120,7 +106,7 @@ async function load() {
 onMounted(load)
 
 async function createProduct() {
-  if (!newName.value.trim()) return
+  if (!canManage.value || productWriteBusy.value || !newName.value.trim()) return
   creating.value = true
   error.value = null
   try {
@@ -153,7 +139,9 @@ async function createProduct() {
 }
 
 function openEdit(p: Product) {
+  if (!canManage.value || productWriteBusy.value) return
   editing.value = p
+  editError.value = null
   editName.value = p.name
   editSku.value = p.sku
   editUnit.value = p.unit
@@ -161,7 +149,7 @@ function openEdit(p: Product) {
   editActive.value = p.active
   editProvenance.value = p.provenance
   editCategory.value = p.category
-  editFamilyBasketQuantity.value = p.familyBasketQuantity
+  editFamilyBasketQuantity.value = p.familyBasketQuantity ?? 0
   editInventoryItemId.value = p.inventoryItemId ?? ''
 }
 
@@ -172,15 +160,17 @@ function inventoryChoicesFor(product: Product) {
 }
 
 function cancelEdit() {
+  if (savingEdit.value) return
   editing.value = null
 }
 
 async function saveEdit() {
-  if (!editing.value) return
+  const product = editing.value
+  if (!product || !canManage.value || productWriteBusy.value) return
   savingEdit.value = true
-  error.value = null
+  editError.value = null
   try {
-    await api(`/api/products/${editing.value.id}`, {
+    await api(`/api/products/${product.id}`, {
       method: 'PATCH',
       body: JSON.stringify({
         sku: editSku.value.trim().toUpperCase(),
@@ -190,74 +180,48 @@ async function saveEdit() {
         active: editActive.value,
         provenance: editProvenance.value,
         category: editCategory.value,
-        familyBasketQuantity: editFamilyBasketQuantity.value,
+        ...(editFamilyBasketQuantity.value !== (product.familyBasketQuantity ?? 0)
+          ? { familyBasketQuantity: editFamilyBasketQuantity.value }
+          : {}),
         inventoryItemId: editInventoryItemId.value || null,
       }),
     })
     editing.value = null
     await load()
   } catch (e) {
-    error.value = e instanceof Error ? e.message : t('products.saveFailed')
+    editError.value = e instanceof Error ? e.message : t('products.saveFailed')
   } finally {
     savingEdit.value = false
   }
 }
 
-async function addDeliverySlot() {
-  if (!newDelivery.label.trim()) return
-  savingDelivery.value = true
-  error.value = null
-  try {
-    await api('/api/products/delivery-slots', {
-      method: 'POST',
-      body: JSON.stringify({
-        ...newDelivery,
-        label: newDelivery.label.trim(),
-        sortOrder: deliverySlots.value.length + 1,
-      }),
-    })
-    newDelivery.label = ''
-    await load()
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : t('products.deliverySaveFailed')
-  } finally {
-    savingDelivery.value = false
+async function saveBasketQuantity(productId: string, quantity: number) {
+  if (!canManage.value || loading.value || productWriteBusy.value || editing.value) {
+    throw new Error(t('products.saveFailed'))
   }
-}
-
-async function toggleDeliverySlot(slot: DeliverySlot) {
-  savingDelivery.value = true
-  error.value = null
+  savingBasket.value = true
   try {
-    await api(`/api/products/delivery-slots/${slot.id}`, {
+    const { product } = await api<{ product: Product }>(`/api/products/${productId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ active: !slot.active }),
+      body: JSON.stringify({ familyBasketQuantity: quantity }),
     })
-    await load()
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : t('products.deliverySaveFailed')
+    products.value = products.value.map(row => row.id === productId ? { ...row, ...product } : row)
   } finally {
-    savingDelivery.value = false
+    savingBasket.value = false
   }
 }
-
-const dayNames = computed(() => [
-  t('products.sunday'),
-  t('products.monday'),
-  t('products.tuesday'),
-  t('products.wednesday'),
-  t('products.thursday'),
-  t('products.friday'),
-  t('products.saturday'),
-])
 
 async function deactivate(p: Product) {
+  if (!canRemove.value || productWriteBusy.value) return
+  removing.value = true
   error.value = null
   try {
     await api(`/api/products/${p.id}`, { method: 'DELETE' })
     await load()
   } catch (e) {
     error.value = e instanceof Error ? e.message : t('products.removeFailed')
+  } finally {
+    removing.value = false
   }
 }
 </script>
@@ -272,6 +236,14 @@ async function deactivate(p: Product) {
     </div>
 
     <p v-if="error" class="mt-4 text-sm text-red-300">{{ error }}</p>
+
+    <FamilyBasketSettings
+      :products="products"
+      :loading="loading"
+      :disabled="productWriteBusy || Boolean(editing)"
+      :can-manage="canManage"
+      :save-quantity="saveBasketQuantity"
+    />
 
     <!-- Add product -->
     <CollapsibleSection
@@ -313,7 +285,7 @@ async function deactivate(p: Product) {
           class="bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
         />
         <button
-          :disabled="creating || !newName.trim() || !newSku.trim()"
+          :disabled="productWriteBusy || !newName.trim() || !newSku.trim()"
           class="px-4 py-2 rounded-lg bg-farm-green/20 text-farm-green text-sm font-semibold hover:bg-farm-green/30 disabled:opacity-40"
           @click="createProduct"
         >
@@ -344,6 +316,7 @@ async function deactivate(p: Product) {
             v-model.number="newFamilyBasketQuantity"
             type="number"
             min="0"
+            max="100"
             step="1"
             class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
           />
@@ -352,87 +325,7 @@ async function deactivate(p: Product) {
       </div>
     </CollapsibleSection>
 
-    <CollapsibleSection
-      class="mt-4"
-      :title="t('products.deliveryDays')"
-      :default-open="false"
-      test-id="products-delivery-section"
-    >
-      <p class="mb-4 text-sm text-slate-400">{{ t('products.deliveryDaysHint') }}</p>
-      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-[1.5fr_1fr_1fr_1fr_1fr_auto]">
-        <label class="block">
-          <span class="text-xs text-slate-400">{{ t('products.deliveryLabel') }}</span>
-          <input
-            v-model="newDelivery.label"
-            class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
-        </label>
-        <label class="block">
-          <span class="text-xs text-slate-400">{{ t('products.deliveryDay') }}</span>
-          <select
-            v-model.number="newDelivery.dayOfWeek"
-            class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          >
-            <option v-for="(day, index) in dayNames" :key="day" :value="index">{{ day }}</option>
-          </select>
-        </label>
-        <label class="block">
-          <span class="text-xs text-slate-400">{{ t('products.startTime') }}</span>
-          <input
-            v-model="newDelivery.startTime"
-            type="time"
-            class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
-        </label>
-        <label class="block">
-          <span class="text-xs text-slate-400">{{ t('products.endTime') }}</span>
-          <input
-            v-model="newDelivery.endTime"
-            type="time"
-            class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
-        </label>
-        <label class="block">
-          <span class="text-xs text-slate-400">{{ t('products.cutoffHours') }}</span>
-          <input
-            v-model.number="newDelivery.cutoffHours"
-            type="number"
-            min="0"
-            class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
-          />
-        </label>
-        <button
-          :disabled="savingDelivery || !newDelivery.label.trim()"
-          class="self-end px-4 py-2 rounded-lg bg-farm-green/20 text-farm-green text-sm font-semibold hover:bg-farm-green/30 disabled:opacity-40"
-          @click="addDeliverySlot"
-        >
-          {{ t('products.addDeliveryDay') }}
-        </button>
-      </div>
-      <div v-if="deliverySlots.length" class="mt-4 grid gap-2 sm:grid-cols-2">
-        <div
-          v-for="slot in deliverySlots"
-          :key="slot.id"
-          class="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3"
-          :class="{ 'opacity-50': !slot.active }"
-        >
-          <div>
-            <p class="font-semibold text-white">{{ slot.label }}</p>
-            <p class="text-xs text-slate-400">
-              {{ dayNames[slot.dayOfWeek] }} · {{ slot.startTime }}–{{ slot.endTime }} ·
-              {{ slot.cutoffHours }}h {{ t('products.cutoffHours').toLowerCase() }}
-            </p>
-          </div>
-          <button
-            class="rounded-lg bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-            :disabled="savingDelivery"
-            @click="toggleDeliverySlot(slot)"
-          >
-            {{ slot.active ? t('products.disable') : t('products.enable') }}
-          </button>
-        </div>
-      </div>
-    </CollapsibleSection>
+    <ShopDeliverySettings />
 
     <div v-if="loading" class="mt-8 text-slate-400">{{ t('products.loading') }}</div>
 
@@ -478,6 +371,7 @@ async function deactivate(p: Product) {
         <div class="flex gap-2 shrink-0">
           <button
             class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700"
+            :disabled="productWriteBusy"
             @click="openEdit(p)"
           >
             {{ t('products.edit') }}
@@ -485,6 +379,7 @@ async function deactivate(p: Product) {
           <button
             v-if="p.active && canRemove"
             class="text-xs px-3 py-1.5 rounded-lg bg-red-900/40 text-red-300 hover:bg-red-900/60"
+            :disabled="productWriteBusy"
             @click="deactivate(p)"
           >
             {{ t('products.remove') }}
@@ -494,14 +389,25 @@ async function deactivate(p: Product) {
     </div>
 
     <!-- Edit modal -->
-    <div
-      v-if="editing"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-      @click.self="cancelEdit"
+    <AccessibleDialog
+      :open="Boolean(editing)"
+      title-id="product-editor-title"
+      :close-label="t('common.close')"
+      variant="editor"
+      :close-on-backdrop="false"
+      @close="cancelEdit"
     >
-      <div class="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-6">
-        <h3 class="font-bold text-white">{{ t('products.editProduct') }}</h3>
-        <div class="mt-4 space-y-3">
+      <form v-if="editing" class="mx-auto w-full max-w-2xl p-5 sm:p-8" @submit.prevent="saveEdit">
+        <header class="flex items-center justify-between gap-3">
+          <h2 id="product-editor-title" class="text-xl font-black">{{ t('products.editProduct') }}</h2>
+          <button
+            type="button"
+            class="min-h-11 rounded-lg bg-slate-800 px-3 py-2 text-sm font-semibold hover:bg-slate-700"
+            :disabled="savingEdit"
+            @click="cancelEdit"
+          >{{ t('common.close') }}</button>
+        </header>
+        <fieldset class="mt-5 grid gap-4 sm:grid-cols-2" :disabled="savingEdit">
           <label class="block">
             <span class="text-xs text-slate-400">SKU</span>
             <input
@@ -514,6 +420,7 @@ async function deactivate(p: Product) {
             <span class="text-xs text-slate-400">{{ t('products.name') }}</span>
             <input
               v-model="editName"
+              autofocus
               class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
             />
           </label>
@@ -560,15 +467,18 @@ async function deactivate(p: Product) {
               v-model.number="editFamilyBasketQuantity"
               type="number"
               min="0"
+              max="100"
               step="1"
+              required
               class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
             />
+            <span class="mt-1 block text-[11px] text-slate-500">{{ t('products.familyBasketHint') }}</span>
           </label>
           <label class="flex items-center gap-2 text-sm text-slate-300">
             <input v-model="editActive" type="checkbox" class="rounded-sm" />
             {{ t('products.activeShown') }}
           </label>
-          <label class="block">
+          <label class="block sm:col-span-2">
             <span class="text-xs text-slate-400">{{ t('products.stockLink') }}</span>
             <select
               v-model="editInventoryItemId"
@@ -584,24 +494,27 @@ async function deactivate(p: Product) {
               </option>
             </select>
           </label>
-        </div>
+        </fieldset>
+        <p v-if="editError" role="alert" class="mt-4 text-sm text-red-300">{{ editError }}</p>
         <div class="mt-6 flex justify-end gap-2">
           <button
+            type="button"
             class="px-4 py-2 rounded-lg bg-slate-800 text-slate-200 text-sm hover:bg-slate-700"
+            :disabled="savingEdit"
             @click="cancelEdit"
           >
             {{ t('products.cancel') }}
           </button>
           <button
+            type="submit"
             :disabled="savingEdit || !editName.trim() || !editSku.trim()"
             class="px-4 py-2 rounded-lg bg-farm-green/20 text-farm-green text-sm font-semibold hover:bg-farm-green/30 disabled:opacity-40"
-            @click="saveEdit"
           >
             {{ savingEdit ? t('products.saving') : t('products.save') }}
           </button>
         </div>
-      </div>
-    </div>
+      </form>
+    </AccessibleDialog>
 
     <datalist id="product-unit-options">
       <option v-for="u in UNIT_OPTIONS" :key="u" :value="u" />

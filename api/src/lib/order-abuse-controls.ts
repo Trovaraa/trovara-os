@@ -1,4 +1,5 @@
 import { and, eq, gte, sql } from 'drizzle-orm'
+import type { db as orderDb } from '../db/index.js'
 import { orders } from '../db/schema.js'
 import { cartTotalKobo, type CartLine, type CatalogItem } from './customer-cart.js'
 
@@ -64,8 +65,9 @@ export function flagAbsurdOrder(cart: CartLine[], catalog: CatalogItem[]): boole
 export async function checkDailyOrderVelocity(
   farmId: string,
   contactId: string,
+  reader?: Pick<typeof orderDb, 'select'>,
 ): Promise<OrderAbuseCheck> {
-  const { db } = await import('../db/index.js')
+  const db = reader ?? (await import('../db/index.js')).db
   const startOfDay = new Date()
   startOfDay.setHours(0, 0, 0, 0)
 
