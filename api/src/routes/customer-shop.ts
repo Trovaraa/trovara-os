@@ -35,6 +35,12 @@ import {
 } from '../lib/customer-orders.js'
 import { orderReference } from '../lib/customer-cart.js'
 import {
+  deliveryReportSchema,
+  deliveryVerificationsForOrders,
+  emptyDeliveryVerification,
+  recordDeliveryReport,
+} from '../lib/order-delivery-reports.js'
+import {
   nextShopDeliveryWindow,
   nextShopRecurringCheckout,
   shopDeliveryWindowOn,
@@ -842,7 +848,7 @@ customerShopRoutes.get('/orders', async (c) => {
   const contacts = await db
     .select({ id: customerContacts.id })
     .from(customerContacts)
-    .where(eq(customerContacts.customerAccountId, account.id))
+    .where(and(eq(customerContacts.customerAccountId, account.id), eq(customerContacts.farmId, account.farmId)))
   const contactIds = contacts.map((row) => row.id)
   if (!contactIds.length) return c.json({ orders: [] })
 
@@ -874,10 +880,12 @@ customerShopRoutes.get('/orders', async (c) => {
     .orderBy(desc(orders.createdAt))
 
   const ids = rows.map((row) => row.id)
+  const deliveryVerifications = await deliveryVerificationsForOrders(ids, 'customer')
   const items = ids.length
     ? await db
         .select({
           orderId: orderItems.orderId,
+          orderItemId: orderItems.id,
           productId: orderItems.productId,
           productName: orderItems.productName,
           quantity: orderItems.quantity,
@@ -900,11 +908,36 @@ customerShopRoutes.get('/orders', async (c) => {
           ? null
           : lines.reduce((total, item) => total + (item.lineTotalKobo ?? 0), row.deliveryFeeKobo),
         items: lines,
+        deliveryVerification: deliveryVerifications.get(row.id) ?? emptyDeliveryVerification,
         traceabilityUrl: row.publicToken && row.farmSlug ? publicLotPageUrl(row.farmSlug, row.publicToken) : null,
       }
     }),
   })
 })
+
+customerShopRoutes.post(
+  '/orders/:id/delivery-receipt',
+  async (c, next) => {
+    if (!(await currentCustomer(c))) return c.json({ error: 'Sign in required.' }, 401)
+    await next()
+  },
+  zValidator('param', z.object({ id: z.uuid() })),
+  zValidator('json', deliveryReportSchema),
+  async (c) => {
+    const account = await currentCustomer(c)
+    if (!account) return c.json({ error: 'Sign in required.' }, 401)
+    const result = await recordDeliveryReport({
+      orderId: c.req.valid('param').id,
+      farmId: account.farmId,
+      side: 'customer',
+      actorId: account.id,
+      items: c.req.valid('json').items,
+    })
+    c.header('Cache-Control', 'no-store')
+    if (result.error) return c.json({ error: result.error }, result.status)
+    return c.json({ deliveryVerification: result.deliveryVerification })
+  },
+)
 
 customerShopRoutes.post(
   '/orders/resume',

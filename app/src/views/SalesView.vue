@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/AppLayout.vue'
+import OrderDeliveryVerification, { type DeliveryVerification } from '@/components/sales/OrderDeliveryVerification.vue'
 import { useAuthStore } from '@/stores/auth'
 import { api, resolveApiUrl } from '@/lib/api'
 
@@ -18,6 +19,7 @@ function paymentStatusLabel(status: string): string {
 }
 
 type OrderItem = {
+  orderItemId?: string
   productName: string
   unit: string
   quantity: number
@@ -42,6 +44,7 @@ type Order = {
   customerContactId?: string | null
   reference?: string
   items?: OrderItem[]
+  deliveryVerification?: DeliveryVerification
   notes?: string
   dispatchedAt?: string
   deliveryPhotoUrl?: string | null
@@ -143,6 +146,10 @@ function canRefund(order: Order): boolean {
 
 function canResendPayLink(order: Order): boolean {
   return order.paymentStatus === 'unpaid'
+}
+
+function canRecordHandoff(order: Order): boolean {
+  return order.status === 'dispatched' || order.status === 'delivered'
 }
 
 async function load() {
@@ -460,6 +467,16 @@ function closeCustomer() {
         <p v-if="order.deliveryPhotoUrl" class="text-xs text-slate-500 mt-1">
           Delivery photo on file
         </p>
+        <OrderDeliveryVerification
+          v-if="order.items?.length && order.deliveryVerification
+            && (canRecordHandoff(order) || order.deliveryVerification.dispatch || order.deliveryVerification.customer)"
+          :order-id="order.id"
+          :reference="order.reference"
+          :items="order.items"
+          :verification="order.deliveryVerification"
+          :can-record="auth.canManageOrders && canRecordHandoff(order)"
+          @recorded="order.deliveryVerification = $event"
+        />
       </div>
     </div>
 

@@ -128,7 +128,7 @@ export async function csrfMiddleware(c: Context, next: Next) {
 
   // Unauthenticated shop mutations: defer to the route (401) instead of CSRF 403.
   if (
-    CUSTOMER_SESSION_MUTATION_PATHS.has(c.req.path) &&
+    (CUSTOMER_SESSION_MUTATION_PATHS.has(c.req.path) || /^\/shop\/orders\/[^/]+\/delivery-receipt$/.test(c.req.path)) &&
     !getCookie(c, CUSTOMER_SESSION_COOKIE)
   ) {
     await next()

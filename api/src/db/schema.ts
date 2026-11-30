@@ -2277,6 +2277,22 @@ export const orderItems = pgTable('order_items', {
   lineTotalKobo: integer('line_total_kobo').default(0).notNull(),
 })
 
+export const orderDeliveryReports = pgTable(
+  'order_delivery_reports',
+  {
+    orderId: uuid('order_id').references(() => orders.id, { onDelete: 'cascade' }).notNull(),
+    side: text('side').$type<'dispatch' | 'customer'>().notNull(),
+    actorId: uuid('actor_id').notNull(),
+    recordedAt: timestamp('recorded_at', { withTimezone: true }).defaultNow().notNull(),
+    items: jsonb('items').$type<Array<{ orderItemId: string; quantity: number }>>().notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orderId, t.side] }),
+    check('order_delivery_reports_side_check', sql`${t.side} in ('dispatch', 'customer')`),
+    check('order_delivery_reports_items_check', sql`jsonb_typeof(${t.items}) = 'array'`),
+  ],
+)
+
 // A recurring basket is a saved proposal, never an automatic charge. Each due
 // basket must be reviewed and submitted through the normal checkout endpoint.
 export const customerRecurringOrders = pgTable(
