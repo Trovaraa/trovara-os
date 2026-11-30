@@ -256,6 +256,7 @@ alertsRoutes.post('/run-proactive', zValidator('json', cronSchema), async (c) =>
     const supTg = await notifySupervisorsTelegram(auth.user.farmId, supMsg, {
       actorUserId: auth.user.id,
       reason: `${reason}_assets`,
+      recipientPermission: 'tasks.assign',
     })
     const supWa = await notifySupervisors(auth.user.farmId, supMsg, {
       actorUserId: auth.user.id,

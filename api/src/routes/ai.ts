@@ -15,6 +15,7 @@ import {
   parseJsonFromLlm,
 } from '../lib/llm.js'
 import { buildFarmContext } from '../lib/farm-context.js'
+import { renderAssistantDeliveryTable } from '../lib/assistant-customer-events.js'
 import {
   buildButlerPrompt,
   CROP_DIAGNOSIS_PROMPT,
@@ -718,11 +719,14 @@ aiRoutes.post('/ask', zValidator('json', askSchema), async (c) => {
     }
   }
 
-  if (!isLlmConfigured()) {
-    const answer = webCopilotLlmOffMessage(locale)
+  const table = !imageUrl && locale === 'en'
+    ? await renderAssistantDeliveryTable(user, safeQuestion).catch(() => null)
+    : null
+  if (table || !isLlmConfigured()) {
+    const answer = table ?? webCopilotLlmOffMessage(locale)
     const assistantMessage = await appendAiMessage({ user, conversationId: conversation.id, role: 'assistant', content: answer })
     return c.json({
-      placeholder: true,
+      placeholder: table === null,
       answer,
       question,
       conversationId: conversation.id,
@@ -745,7 +749,7 @@ aiRoutes.post('/ask', zValidator('json', askSchema), async (c) => {
   }
 
   try {
-    const context = await buildFarmContext(user, locale, safeQuestion)
+    const context = await buildFarmContext(user, locale, safeQuestion, { includeActivity: true })
     const systemPrompt = buildButlerPrompt(context, { replyLocale: locale })
 
     let result: { text: string; model: string }
