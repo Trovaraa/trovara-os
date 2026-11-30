@@ -32,7 +32,7 @@ function mountProducts(root: HTMLElement) {
 const wrappers: ReturnType<typeof mountProducts>[] = []
 const hosts: HTMLElement[] = []
 
-async function openSection(sectionId: string) {
+async function openProducts() {
   const host = document.createElement('div')
   host.id = 'app'
   document.body.append(host)
@@ -40,6 +40,11 @@ async function openSection(sectionId: string) {
   const view = mountProducts(host)
   wrappers.push(view)
   await flushPromises()
+  return view
+}
+
+async function openSection(sectionId: string) {
+  const view = await openProducts()
   const section = view.get(`[data-testid="${sectionId}"]`)
   await section.get('button[aria-controls]').trigger('click')
   return { view, section }
@@ -85,6 +90,86 @@ beforeEach(() => {
 afterEach(() => {
   for (const wrapper of wrappers.splice(0)) wrapper.unmount()
   for (const host of hosts.splice(0)) host.remove()
+})
+
+describe('Products Family Basket', () => {
+  const plantain = {
+    id: 'plantain', sku: 'PLANTAIN', name: 'Stage Plantain', unit: 'kg', priceKobo: 150_000,
+    currency: 'NGN', category: 'fresh_from_trovara', provenance: 'trovara_grown',
+    familyBasketQuantity: 2, active: true, sortOrder: 1,
+  }
+  const tomato = {
+    ...plantain, id: 'tomato', sku: 'TOMATO', name: 'Stage Tomato', familyBasketQuantity: undefined, sortOrder: 2,
+  }
+  const pepper = {
+    ...plantain, id: 'pepper', sku: 'PEPPER', name: 'Stage Pepper',
+    familyBasketQuantity: 1, active: false, sortOrder: 3,
+  }
+
+  function stockCatalogue() {
+    const fallback = api.getMockImplementation()!
+    const catalogue = [plantain, tomato, pepper].map(product => ({ ...product }))
+    api.mockImplementation(async (path: string, options?: RequestInit) => {
+      if (path === '/api/products') return { products: catalogue }
+      const item = catalogue.find(product => path === `/api/products/${product.id}`)
+      if (item && options?.method === 'PATCH') {
+        Object.assign(item, JSON.parse(String(options.body)))
+        return { product: { ...item } }
+      }
+      return fallback(path, options)
+    })
+  }
+
+  it('surfaces the included products and saves individual quantities without rewriting the catalogue', async () => {
+    stockCatalogue()
+    const view = await openProducts()
+    const summary = view.get('section[aria-labelledby="family-basket-heading"]')
+    expect(summary.text()).toContain('Stage Plantain · 2 kg')
+    expect(summary.text()).toContain('The Family Basket is unavailable in Shop while it includes an inactive product.')
+    await button(summary, 'Manage Family Basket').trigger('click')
+
+    const editor = dialog()
+    const input = editor.get('input[aria-label="Family Basket quantity for Stage Tomato"]')
+    expect((input.element as HTMLInputElement).value).toBe('0')
+    await input.setValue('1.5')
+    const form = new DOMWrapper(input.element.closest('form')!)
+    await form.trigger('submit')
+    expect(editor.get('[role="alert"]').text()).toBe('Enter a whole number from 0 to 100.')
+    expect(api.mock.calls.filter(([, options]) => options?.method)).toHaveLength(0)
+
+    await input.setValue('3')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(api).toHaveBeenCalledWith('/api/products/tomato', {
+      method: 'PATCH', body: JSON.stringify({ familyBasketQuantity: 3 }),
+    })
+    expect(summary.text()).toContain('Stage Tomato · 3 kg')
+    expect(editor.get('[role="status"]').text()).toContain('Saved Family Basket quantity for Stage Tomato')
+
+    await editor.get('button[aria-label="Remove Stage Pepper from Family Basket"]').trigger('click')
+    await flushPromises()
+    expect(api).toHaveBeenCalledWith('/api/products/pepper', {
+      method: 'PATCH', body: JSON.stringify({ familyBasketQuantity: 0 }),
+    })
+    expect(summary.text()).not.toContain('Stage Pepper')
+    expect(summary.text()).not.toContain('unavailable in Shop')
+  })
+
+  it('keeps the product editor accessible and avoids overwriting an untouched basket quantity', async () => {
+    stockCatalogue()
+    const view = await openProducts()
+    await button(view, 'Edit / rename').trigger('click')
+    const editor = dialog()
+    expect(editor.get('h2').text()).toBe('Edit product')
+    expect(editor.classes()).toContain('overflow-y-auto')
+    expect((field(editor, 'Family Basket minimum quantity').element as HTMLInputElement).value).toBe('2')
+    await field(editor, 'Name').setValue('Stage Ripe Plantain')
+    await submit(editor)
+    const update = api.mock.calls.find(([path, options]) => path === '/api/products/plantain' && options?.method === 'PATCH')
+    const body = JSON.parse(String(update?.[1]?.body))
+    expect(body.name).toBe('Stage Ripe Plantain')
+    expect(body).not.toHaveProperty('familyBasketQuantity')
+  })
 })
 
 describe('Products delivery settings', () => {
