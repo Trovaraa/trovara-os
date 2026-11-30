@@ -30,6 +30,8 @@ import { sanitizeFarmDataField } from './sanitize-input.js'
 import type { ReplyLocale } from './reply-locale.js'
 import { resolveStaffReplyLocale } from './reply-locale.js'
 import { searchApprovedKnowledge, type KnowledgeSearchResult } from './knowledge-index.js'
+import { buildAssistantCustomerEvents } from './assistant-customer-events.js'
+import { buildAssistantFarmEvents } from './assistant-farm-events.js'
 
 const MAX_TASKS_IN_CONTEXT = 80
 
@@ -113,6 +115,7 @@ export async function buildFarmContext(
   user: SessionUser,
   replyLocale?: ReplyLocale | string | null,
   knowledgeQuery?: string | null,
+  options?: { includeActivity?: boolean },
 ): Promise<string> {
   const locale = resolveStaffReplyLocale(replyLocale)
   const farmId = user.farmId
@@ -123,7 +126,7 @@ export async function buildFarmContext(
   const canSeeLand = hasPermission(user, 'zones.manage') || hasPermission(user, 'crops.manage') || hasPermission(user, 'census.create')
   const canSeeLivestock = hasPermission(user, 'livestock.manage') || hasPermission(user, 'livestock.log')
   const canSeeInventory = hasPermission(user, 'inventory.read') || hasPermission(user, 'inventory.count')
-  const canSeeOrders = hasPermission(user, 'orders.read')
+  const canSeeOrders = user.role !== 'field_worker' && hasPermission(user, 'orders.read')
   const canSeeOrderPii = hasPermission(user, 'orders.pii')
   const canSeeTraceability = hasPermission(user, 'traceability.export') || canSeeOrders
   const canSeeAttendanceRoster = hasPermission(user, 'attendance.roster')
@@ -142,6 +145,13 @@ export async function buildFarmContext(
 
   const since30 = new Date()
   since30.setDate(since30.getDate() - 30)
+  const activityQuestion = options?.includeActivity ? knowledgeQuery?.trim() : undefined
+  const assistantEvents = activityQuestion
+    ? Promise.all([
+        buildAssistantFarmEvents(user, activityQuestion).catch(() => ['Farm event lookup is temporarily unavailable.']),
+        buildAssistantCustomerEvents(user, activityQuestion).catch(() => ['Customer event lookup is temporarily unavailable.']),
+      ])
+    : Promise.resolve([])
 
   const [
     farm,
@@ -166,6 +176,7 @@ export async function buildFarmContext(
     purchaseOrderRows,
     guidelineRows,
     anomalyRows,
+    eventSections,
   ] = await Promise.all([
     db.select().from(farms).where(eq(farms.id, farmId)).limit(1),
     taskScope
@@ -311,6 +322,7 @@ export async function buildFarmContext(
           .where(and(eq(anomalyObservations.farmId, farmId), eq(anomalyObservations.status, 'observed')))
           .orderBy(desc(anomalyObservations.lastObservedAt)).limit(20)
       : Promise.resolve([]),
+    assistantEvents,
   ])
 
   const lines: string[] = []
@@ -555,6 +567,10 @@ export async function buildFarmContext(
       )
     }
     lines.push('')
+  }
+
+  for (const section of eventSections) {
+    if (section.length) lines.push(...section, '')
   }
 
   if (purchaseOrderRows.length) {

@@ -53,6 +53,12 @@ Revoke the link anytime from Settings.
 
 > `/link email` is **disabled** - that flow was removed for security.
 
+## Look up recorded activity
+
+Ask a question in OS AI or send it to the linked staff Telegram bot. For example, ask “What zone changes were recorded today?” or “Show the dispatch handoff and customer confirmation for TRV-ORD-123ABC.”
+
+Use the order reference from Sales to look up an older order. The assistants can show saved payment and delivery milestones, the time each side reported, and quantities that differ. A missing report means the record still lacks that confirmation. Telegram looks up the linked staff member’s current OS grants before handling a message or button.
+
 ## Field / ops commands (staff)
 
 Whatever field workers and supervisors do day-to-day in the app for **attendance and tasks** also works on Telegram (text, slash menu, or voice after transcription). Type `/ops` for the localized menu.
@@ -74,13 +80,11 @@ Telegram also supports role-scoped draft-and-confirm flows. Admin/Supervisor can
 draft tasks, stock/opening counts, low-stock acknowledgements, zones, plots,
 crops and livestock batches. Field operations can draft the census, asset-count
 and livestock-log actions granted to that role. Sales keeps order, fulfilment and
-support commands but cannot change inventory. `help` shows only the commands the
-linked user may run.
+support commands. The linked user’s current OS grants govern each action.
 
-**Role-scoped menus:** After you link, typing `/` or `help` shows only commands for
-your role. Every staff role (Admin, Supervisor, Sales, and Field worker) sees
-clock-in and clock-out; other commands remain role-specific. Telegram also sets
-a per-chat slash menu for your role.
+**Role shortcuts:** After you link, typing `/` or `help` shows common commands for
+your base staff role. Every staff role sees clock-in and clock-out. Telegram
+checks custom grants when you use a shortcut.
 
 ## Next build plan (staff butler parity)
 

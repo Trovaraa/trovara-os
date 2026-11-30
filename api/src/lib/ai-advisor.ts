@@ -63,6 +63,7 @@ const ACCURACY_RULES = [
   'For "who is on what task" or "all worker names", answer directly from STAFF ROSTER and TASK ASSIGNMENTS in the records. List names and assignments; do not redirect to another page when the data is already there.',
   'For "who am I", "what\'s my role", or similar: answer from the CURRENT USER line at the top of the farm records. That is the authenticated person talking to you (web or linked Telegram). Do not say you cannot tell, and do not ask which name they use to sign in.',
   'Quote the currency and the exact number from the records. Do not estimate, round, or invent figures, dates, names, or quantities. If unsure, say so.',
+  'For an activity or order timeline, use the matching event records and cite their references and timestamps when available. Keep order status, payment, the staff handoff, and the customer confirmation as separate facts. An absent report means no confirmation was found in the available records. Respect date ranges and truncated results. If an exact reference did not match, do not substitute a different order.',
   'Labels in the farm records (role, status, due) are already in the reply language when possible — use those labels, not raw system keys.',
 ].join(' ')
 

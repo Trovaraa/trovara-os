@@ -1,5 +1,4 @@
-import type { SessionUser } from './session.js'
-import { users } from '../db/schema.js'
+import type { TelegramStaffUser } from './telegram-staff.js'
 import type { PreferredLocale } from '../db/schema.js'
 import { canManageOrders } from './rbac.js'
 import {
@@ -14,6 +13,7 @@ import { transitionTaskFromCallback } from './staff-ops.js'
 import {
   cancelActionDraft,
   confirmActionDraft,
+  getPendingActionDraft,
 } from './task-drafts.js'
 import { canonicalDraftPayload, unhandledDraftMessage } from './draft-canonical.js'
 import {
@@ -37,29 +37,6 @@ import { applyConfirmedZoneDraft } from './action-draft-zones.js'
 import { applyConfirmedLivestockLogDraft } from './action-draft-livestock-log.js'
 import { applyConfirmedLotDraft } from './lot-enrich.js'
 
-type DbUser = typeof users.$inferSelect
-
-function toSessionUser(u: DbUser): SessionUser {
-  return {
-    id: u.id,
-    farmId: u.farmId,
-    email: u.email,
-    name: u.name,
-    role: u.role,
-    mustChangePassword: u.mustChangePassword,
-  }
-}
-
-function toActor(u: DbUser) {
-  return {
-    id: u.id,
-    farmId: u.farmId,
-    role: u.role,
-    name: u.name,
-    preferredLocale: u.preferredLocale,
-  }
-}
-
 export async function deliverPrintQr(chatId: number, lot: PrintableLot): Promise<void> {
   const { png, publicUrl, labelUrl } = await buildLotQrPng(lot)
   const caption = [
@@ -77,7 +54,7 @@ export async function deliverPrintQr(chatId: number, lot: PrintableLot): Promise
 }
 
 export async function handleCallbackQuery(
-  dbUser: DbUser,
+  user: TelegramStaffUser,
   callback: NonNullable<TelegramUpdate['callback_query']>,
 ) {
   const chatId = callback.message?.chat.id
@@ -85,7 +62,6 @@ export async function handleCallbackQuery(
 
   await answerTelegramCallbackQuery(callback.id)
 
-  const user = toSessionUser(dbUser)
   const parts = callback.data.split(':')
 
   if (parts[0] === 'lang' && parts[1]) {
@@ -94,9 +70,9 @@ export async function handleCallbackQuery(
       await sendTelegramMessage(chatId, 'Unknown language.')
       return
     }
-    await setUserPreferredLocale(dbUser.id, locale)
+    await setUserPreferredLocale(user.id, locale)
     await sendTelegramMessage(chatId, languageSavedMessage(locale))
-    await sendTelegramMessage(chatId, orderCommandHelp(locale))
+    if (canManageOrders(user)) await sendTelegramMessage(chatId, orderCommandHelp(locale))
     return
   }
 
@@ -108,7 +84,7 @@ export async function handleCallbackQuery(
       return
     }
     const result = await transitionTaskFromCallback({
-      actor: toActor(dbUser),
+      actor: user,
       taskId,
       action: action as 'start' | 'done' | 'approve' | 'reject',
     })
@@ -149,7 +125,7 @@ export async function handleCallbackQuery(
       return
     }
     const result = await transitionOrderFromCallback({
-      actor: toActor(dbUser),
+      actor: user,
       orderId,
       action: action as 'confirm' | 'cancel' | 'dispatch' | 'deliver',
     })
@@ -165,6 +141,13 @@ export async function handleCallbackQuery(
   const [action, draftId] = parts
   if (!draftId || (action !== 'confirm' && action !== 'cancel')) {
     await sendTelegramMessage(chatId, 'Unknown button action.')
+    return
+  }
+
+  const pending = await getPendingActionDraft(draftId, user.id)
+  if (!pending || pending.farmId !== user.farmId ||
+    pending.channel !== 'telegram' || pending.externalChatId !== String(chatId)) {
+    await sendTelegramMessage(chatId, 'Draft expired, already used, or unavailable in this chat.')
     return
   }
 

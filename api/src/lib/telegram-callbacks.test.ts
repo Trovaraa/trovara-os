@@ -5,6 +5,7 @@ const sendTelegramMessage = vi.fn(async () => undefined)
 const sendTelegramPhoto = vi.fn(async () => undefined)
 const cancelActionDraft = vi.fn()
 const confirmActionDraft = vi.fn()
+const getPendingActionDraft = vi.fn()
 const applyConfirmedOpsDraft = vi.fn()
 const applyConfirmedInventoryDraft = vi.fn()
 const applyConfirmedZoneDraft = vi.fn()
@@ -27,6 +28,7 @@ vi.mock('./telegram.js', () => ({
 vi.mock('./task-drafts.js', () => ({
   cancelActionDraft,
   confirmActionDraft,
+  getPendingActionDraft,
 }))
 
 type DraftLike = {
@@ -91,10 +93,6 @@ vi.mock('./order-messages.js', () => ({
   orderCommandHelp: () => 'Order help',
 }))
 
-vi.mock('./rbac.js', () => ({
-  canManageOrders: () => true,
-}))
-
 vi.mock('./lot-print.js', () => ({
   findPrintableLotById,
   buildLotQrPng,
@@ -138,6 +136,29 @@ describe('telegram-callbacks handleCallbackQuery', () => {
     applyConfirmedZoneDraft.mockResolvedValue(null)
     applyConfirmedLivestockLogDraft.mockResolvedValue(null)
     applyConfirmedLotDraft.mockResolvedValue(null)
+    getPendingActionDraft.mockResolvedValue({ farmId: 'farm-1', channel: 'telegram', externalChatId: '99' })
+  })
+
+  it('checks resolved grants on previously issued order and label buttons', async () => {
+    const { handleCallbackQuery } = await import('./telegram-callbacks.js')
+    const restricted = {
+      id: 'user-1', farmId: 'farm-1', farmRoleId: 'custom-operations', name: 'Ada',
+      email: 'a@b.com', role: 'supervisor', permissions: [], mustChangePassword: false,
+      preferredLocale: 'en', preferredLocaleSetAt: null, preferredLocalePromptedAt: null,
+    } as const
+    await handleCallbackQuery({ ...restricted, permissions: [] }, callback('order:dispatch:order-1') as never)
+    await handleCallbackQuery({ ...restricted, permissions: [] }, callback('label:lot-1') as never)
+    expect(transitionOrderFromCallback).not.toHaveBeenCalled()
+    expect(findPrintableLotById).not.toHaveBeenCalled()
+
+    transitionOrderFromCallback.mockResolvedValue({ reply: 'Dispatched' })
+    await handleCallbackQuery(
+      { ...restricted, permissions: ['orders.manage'] }, callback('order:dispatch:order-1') as never,
+    )
+    expect(transitionOrderFromCallback).toHaveBeenCalledWith(expect.objectContaining({
+      actor: expect.objectContaining({ farmRoleId: 'custom-operations', permissions: ['orders.manage'] }),
+      action: 'dispatch', orderId: 'order-1',
+    }))
   })
 
   it('no-ops when callback has no chat or data', async () => {
@@ -175,6 +196,19 @@ describe('telegram-callbacks handleCallbackQuery', () => {
     expect(sendTelegramMessage).toHaveBeenCalledWith(99, 'Cancelled. Nothing was written.')
   })
 
+  it('does not consume drafts issued in a different chat or channel', async () => {
+    const { handleCallbackQuery } = await import('./telegram-callbacks.js')
+    getPendingActionDraft.mockResolvedValueOnce({
+      farmId: 'farm-1', channel: 'telegram', externalChatId: '123',
+    }).mockResolvedValueOnce({
+      farmId: 'farm-1', channel: 'web', externalChatId: '99',
+    })
+    await handleCallbackQuery(dbUser, callback('confirm:other-chat') as never)
+    await handleCallbackQuery(dbUser, callback('cancel:web-draft') as never)
+    expect(confirmActionDraft).not.toHaveBeenCalled()
+    expect(cancelActionDraft).not.toHaveBeenCalled()
+  })
+
   it('applies confirmed inventory draft', async () => {
     confirmActionDraft.mockResolvedValue({
       id: 'draft-9',
@@ -195,6 +229,24 @@ describe('telegram-callbacks handleCallbackQuery', () => {
       { sourceLocale: null, translationStatus: 'done' },
     )
     expect(sendTelegramMessage).toHaveBeenCalledWith(99, 'Stock moved.')
+  })
+
+  it('passes freshly resolved grants to the draft executor for reauthorization', async () => {
+    confirmActionDraft.mockResolvedValue({
+      id: 'draft-revoked', farmId: 'farm-1', actionType: 'stock_move', payload: {},
+    })
+    applyConfirmedInventoryDraft.mockResolvedValue('You do not have permission to manage inventory.')
+    const { handleCallbackQuery } = await import('./telegram-callbacks.js')
+    await handleCallbackQuery({
+      id: 'user-1', farmId: 'farm-1', farmRoleId: 'custom-operations', name: 'Ada',
+      email: 'a@b.com', role: 'supervisor', permissions: [], mustChangePassword: false,
+      preferredLocale: 'en', preferredLocaleSetAt: null, preferredLocalePromptedAt: null,
+    }, callback('confirm:draft-revoked') as never)
+    expect(applyConfirmedInventoryDraft).toHaveBeenCalledWith(
+      expect.objectContaining({ farmRoleId: 'custom-operations', permissions: [] }),
+      'stock_move', {}, 'telegram_confirm', expect.anything(),
+    )
+    expect(sendTelegramMessage).toHaveBeenCalledWith(99, 'You do not have permission to manage inventory.')
   })
 
   it('applies the stored English payload without translating again', async () => {

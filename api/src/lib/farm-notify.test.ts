@@ -1,8 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReplyLocale } from './reply-locale.js'
+import type { UserRole } from '../db/schema.js'
 
 type UserRow = { id: string; phone: string | null; preferredLocale: string }
-type LinkRow = { afterValue: { userId: string; chatId: number } }
+type LinkRow = { entityId: string; afterValue: { userId: string; chatId: number } }
+type LinkedUser = UserRow & {
+  farmId: string
+  active: boolean
+  role: UserRole
+  permissions: string[]
+  orderAlertsSubscribed: boolean
+  workerAlertsSubscribed: boolean
+}
 
 /** Rows the fake recipient query returns, and the telegram_link rows after it. */
 let userRows: UserRow[] = []
@@ -29,6 +38,8 @@ vi.mock('../db/index.js', () => ({
 
 const sendWhatsAppText = vi.fn(async (to: string, _body: string) => ({ messageId: `wa-${to}` }))
 const sendTelegramMessage = vi.fn(async (_chatId: number, _text: string, _opts?: unknown) => undefined)
+const resolveActiveTelegramLink = vi.fn<(chatId: number) => Promise<LinkedUser | undefined>>()
+const resolveTelegramStaffUser = vi.fn(async (user: LinkedUser) => user)
 const isWhatsAppConfigured = vi.fn(() => true)
 const toViewerLocale = vi.fn(
   async (args: { english: string; targetLocale?: string | null; farmId: string }) => args.english,
@@ -44,6 +55,14 @@ vi.mock('./telegram.js', () => ({
     sendTelegramMessage(chatId, text, opts),
 }))
 
+vi.mock('./butler-link-codes.js', () => ({
+  resolveActiveTelegramLink: (chatId: number) => resolveActiveTelegramLink(chatId),
+}))
+
+vi.mock('./telegram-staff.js', () => ({
+  resolveTelegramStaffUser: (user: LinkedUser) => resolveTelegramStaffUser(user),
+}))
+
 vi.mock('./farm-events.js', () => ({
   recordFarmEvent: vi.fn(async () => undefined),
 }))
@@ -55,10 +74,12 @@ vi.mock('./content-locale.js', () => ({
 
 const {
   notifyOwner,
+  notifyOrderAlertStaffTelegram,
   notifyRoles,
   notifyRolesTelegram,
   notifyTaskRejected,
   notifyTaskSubmittedForApproval,
+  notifyWorkerAlertStaffTelegram,
   notifyWorkerClockIn,
   relayFreeFormEnglish,
 } = await import('./farm-notify.js')
@@ -80,6 +101,23 @@ function recipients(...locales: string[]): UserRow[] {
   }))
 }
 
+function link(userId: string, chatId: number): LinkRow {
+  return { entityId: String(chatId), afterValue: { userId, chatId } }
+}
+
+function linkedUser(row: UserRow, overrides: Partial<LinkedUser> = {}): LinkedUser {
+  return {
+    ...row,
+    active: true,
+    farmId: FARM,
+    role: 'supervisor',
+    permissions: ['orders.read', 'orders.pii', 'tasks.approve', 'attendance.roster', 'events.read'],
+    orderAlertsSubscribed: false,
+    workerAlertsSubscribed: false,
+    ...overrides,
+  }
+}
+
 /** Text bodies handed to WhatsApp, in send order. */
 function sentBodies(): string[] {
   return sendWhatsAppText.mock.calls.map(([, body]) => body)
@@ -87,6 +125,11 @@ function sentBodies(): string[] {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  resolveActiveTelegramLink.mockReset().mockImplementation(async (chatId) => {
+    const candidate = linkRows.find((row) => row.entityId === String(chatId))
+    const user = userRows.find((row) => row.id === candidate?.afterValue.userId)
+    return user ? linkedUser(user) : undefined
+  })
   isWhatsAppConfigured.mockReturnValue(true)
   toViewerLocale.mockImplementation(async (args) =>
     args.targetLocale && args.targetLocale !== 'en'
@@ -283,7 +326,7 @@ describe('translation failure never drops an alert', () => {
 describe('notifyRolesTelegram per-recipient rendering', () => {
   beforeEach(() => {
     userRows = recipients('en', 'fr', 'yo')
-    linkRows = userRows.map((u, i) => ({ afterValue: { userId: u.id, chatId: 100 + i } }))
+    linkRows = userRows.map((u, i) => link(u.id, 100 + i))
   })
 
   it('sends each linked recipient their own language', async () => {
@@ -297,11 +340,82 @@ describe('notifyRolesTelegram per-recipient rendering', () => {
     ])
   })
 
-  it('reads recipients and links without an N+1', async () => {
+  it('revalidates each candidate before rendering from current preferences', async () => {
+    resolveActiveTelegramLink.mockResolvedValueOnce(linkedUser(userRows[0], { preferredLocale: 'fr' }))
     await notifyRolesTelegram(FARM, ['supervisor'], ({ locale }) => GREETINGS[locale])
 
-    // One query for the recipients, one for the telegram_link rows.
     expect(selectCalls).toBe(2)
+    expect(resolveActiveTelegramLink.mock.calls).toEqual([[100], [101], [102]])
+    expect(sendTelegramMessage.mock.calls[0]?.slice(0, 2)).toEqual([100, 'Bonjour'])
+  })
+
+  it('rejects non-private, revoked, replaced, foreign and inactive chats without falling back to an older link', async () => {
+    userRows = recipients('en', 'en', 'en', 'en', 'en', 'en')
+    linkRows = [
+      link('u1', -400), link('u2', 110), link('u2', 105), link('u3', 120),
+      link('u4', 130), link('u5', 140), { ...link('u6', 150), entityId: '999' },
+    ]
+    resolveActiveTelegramLink
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(linkedUser(userRows[3]))
+      .mockResolvedValueOnce(linkedUser(userRows[3], { farmId: 'another-farm' }))
+      .mockResolvedValueOnce(linkedUser(userRows[4], { active: false }))
+    await expect(notifyRolesTelegram(FARM, ['supervisor'], 'Private content')).resolves.toEqual({ notified: 0 })
+    expect(resolveActiveTelegramLink.mock.calls).toEqual([[110], [120], [130], [140]])
+    expect(sendTelegramMessage).not.toHaveBeenCalled()
+  })
+
+  it('requires the caller-specified effective grant for a restricted role alert', async () => {
+    resolveActiveTelegramLink
+      .mockResolvedValueOnce(linkedUser(userRows[0], { permissions: [] }))
+      .mockResolvedValueOnce(linkedUser(userRows[1], { permissions: ['advisory.use'] }))
+      .mockResolvedValueOnce(linkedUser(userRows[2], { role: 'sales', permissions: ['advisory.use'] }))
+    await expect(notifyRolesTelegram(FARM, ['supervisor'], 'Advisory', { recipientPermission: 'advisory.use' }))
+      .resolves.toEqual({ notified: 1 })
+    expect(sendTelegramMessage.mock.calls.map(([chatId]) => chatId)).toEqual([101])
+  })
+})
+
+describe('Telegram order alert authorization', () => {
+  it('requires both current order grants and the current role or owner subscription', async () => {
+    userRows = recipients('en', 'en', 'en', 'en', 'en', 'en')
+    linkRows = userRows.map((user, index) => link(user.id, index + 1))
+    resolveActiveTelegramLink
+      .mockResolvedValueOnce(linkedUser(userRows[0], { permissions: ['orders.pii'] }))
+      .mockResolvedValueOnce(linkedUser(userRows[1], { permissions: ['orders.read'] }))
+      .mockResolvedValueOnce(linkedUser(userRows[2], { role: 'sales' }))
+      .mockResolvedValueOnce(linkedUser(userRows[3], { role: 'owner', orderAlertsSubscribed: true }))
+      .mockResolvedValueOnce(linkedUser(userRows[4], { role: 'owner', orderAlertsSubscribed: false }))
+      .mockResolvedValueOnce(linkedUser(userRows[5], { role: 'field_worker' }))
+
+    await expect(notifyOrderAlertStaffTelegram(FARM, 'Order contact details')).resolves.toEqual({ notified: 2 })
+    expect(sendTelegramMessage.mock.calls.map(([chatId]) => chatId)).toEqual([3, 4])
+  })
+})
+
+describe('Telegram worker alert authorization', () => {
+  it.each([
+    ['task_awaiting_approval', 'tasks.approve'],
+    ['attendance_clock_in', 'attendance.roster'],
+    ['field_report', 'tasks.approve'],
+    ['urgent_keyword', 'events.read'],
+    ['urgent_photo', 'events.read'],
+  ])('routes %s using %s and preserves owner opt-in', async (reason, permission) => {
+    userRows = recipients('en', 'en', 'en', 'en')
+    linkRows = userRows.map((user, index) => link(user.id, index + 1))
+    resolveActiveTelegramLink
+      .mockResolvedValueOnce(linkedUser(userRows[0], { permissions: [] }))
+      .mockResolvedValueOnce(linkedUser(userRows[1], { permissions: [permission] }))
+      .mockResolvedValueOnce(linkedUser(userRows[2], { role: 'owner', workerAlertsSubscribed: true }))
+      .mockResolvedValueOnce(linkedUser(userRows[3], { role: 'owner', workerAlertsSubscribed: false }))
+    await expect(notifyWorkerAlertStaffTelegram(FARM, 'Worker update', { reason })).resolves.toEqual({ notified: 2 })
+    expect(sendTelegramMessage.mock.calls.map(([chatId]) => chatId)).toEqual([2, 3])
+  })
+
+  it('does not send a Telegram worker alert for an unmapped reason', async () => {
+    await expect(notifyWorkerAlertStaffTelegram(FARM, 'Unknown worker update', { reason: 'unknown_scope' }))
+      .resolves.toEqual({ notified: 0 })
+    expect(sendTelegramMessage).not.toHaveBeenCalled()
   })
 })
 
@@ -380,7 +494,7 @@ describe('notifyTaskSubmittedForApproval', () => {
 describe('notifyTaskRejected', () => {
   it('messages the assigned worker with localized rejection copy and reason', async () => {
     userRows = [{ id: 'u1', phone: '+234800000001', preferredLocale: 'fr' }]
-    linkRows = [{ afterValue: { userId: 'u1', chatId: 42 } }]
+    linkRows = [link('u1', 42)]
 
     await notifyTaskRejected({
       farmId: FARM,

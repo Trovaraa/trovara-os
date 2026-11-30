@@ -441,6 +441,7 @@ export function parseStaffOrderCommand(
 export async function listOrdersForAction(
   farmId: string,
   action: Extract<OrderStaffAction, 'confirm' | 'dispatch' | 'deliver'>,
+  includeCustomerName = true,
 ): Promise<Array<{ id: string; label: string; reference: string }>> {
   const statusFilter =
     action === 'confirm' ? 'pending' : action === 'dispatch' ? 'confirmed' : 'dispatched'
@@ -461,7 +462,7 @@ export async function listOrdersForAction(
     return {
       id: row.id,
       reference,
-      label: `${reference} · ${row.customerName}`,
+      label: includeCustomerName ? `${reference} · ${row.customerName}` : reference,
     }
   })
 }
@@ -474,6 +475,7 @@ export async function tryHandleStaffOrderCommand(params: {
   actor: Actor
   text: string
   deliveryPhotoUrl?: string | null
+  orderPicker?: 'hidden' | 'redacted'
 }): Promise<{
   handled: boolean
   reply?: string
@@ -492,7 +494,10 @@ export async function tryHandleStaffOrderCommand(params: {
         reply: pickLocaleHelp(locale, 'cancel_needs_ref'),
       }
     }
-    const eligible = await listOrdersForAction(params.actor.farmId, action)
+    if (params.orderPicker === 'hidden') {
+      return { handled: true, reply: 'Enter the order reference to perform this action.' }
+    }
+    const eligible = await listOrdersForAction(params.actor.farmId, action, params.orderPicker !== 'redacted')
     if (!eligible.length) {
       return {
         handled: true,

@@ -4,7 +4,7 @@ import { tasks } from '../db/schema.js'
 import type { TaskStatus, UserRole } from '../db/schema.js'
 import { clockIn, clockOut } from './attendance-service.js'
 import { logAudit } from './audit.js'
-import { canApproveTasks } from './rbac.js'
+import { canApproveTasks, canAssignTasks, hasPermission } from './rbac.js'
 import type { SessionUser } from './session.js'
 import { canTransitionTask } from './state-machines.js'
 import { processEvidenceValue } from './evidence-store.js'
@@ -19,6 +19,8 @@ export type StaffOpsActor = {
   role: UserRole
   name: string
   preferredLocale?: string | null
+  farmRoleId?: string | null
+  permissions?: string[]
 }
 
 export type StaffOpsResult = {
@@ -35,6 +37,8 @@ function toSession(actor: StaffOpsActor): SessionUser {
     name: actor.name,
     role: actor.role,
     mustChangePassword: false,
+    farmRoleId: actor.farmRoleId,
+    permissions: actor.permissions,
   }
 }
 
@@ -195,10 +199,19 @@ async function updateTaskStatus(params: {
   if (!existing) return { ok: false, error: 'Task not found' }
 
   const isOwnTask = existing.assignedToId === params.actor.id
-  const performedWorkSelf =
-    isOwnTask && (params.actor.role === 'supervisor' || params.actor.role === 'owner')
+  const hasEffectiveGrants = user.permissions !== undefined || !!user.farmRoleId
+  const effectiveTransitionRole = user.role === 'owner'
+    ? 'owner'
+    : canApproveTasks(user) ? 'supervisor' : 'field_worker'
+  const transitionRole = hasEffectiveGrants ? effectiveTransitionRole : params.actor.role
+  const performedWorkSelf = isOwnTask && (transitionRole === 'supervisor' || transitionRole === 'owner')
 
-  if (params.actor.role === 'field_worker' && !isOwnTask) {
+  if (hasEffectiveGrants && !canAssignTasks(user) && !canApproveTasks(user)
+    && !(isOwnTask && hasPermission(user, 'tasks.work_own'))) {
+    return { ok: false, error: 'Your Trovara OS permissions do not allow this task action.' }
+  }
+
+  if (transitionRole === 'field_worker' && !isOwnTask) {
     return {
       ok: false,
       error: msg(locale, {
@@ -211,7 +224,7 @@ async function updateTaskStatus(params: {
   }
 
   if (
-    !canTransitionTask(existing.status as TaskStatus, params.toStatus, params.actor.role, {
+    !canTransitionTask(existing.status as TaskStatus, params.toStatus, transitionRole, {
       isOwnTask,
       performedWorkSelf,
     })
@@ -405,6 +418,12 @@ export async function tryHandleStaffOpsCommand(params: {
     }
   }
 
+  const user = toSession(params.actor)
+  if ((user.permissions !== undefined || user.farmRoleId) &&
+    !canAssignTasks(user) && !canApproveTasks(user) && !hasPermission(user, 'tasks.work_own')) {
+    return { handled: true, reply: 'Your Trovara OS permissions do not allow access to tasks.' }
+  }
+
   if (parsed.action === 'tasks') {
     const rows = await listMyOpenTasks(params.actor)
     if (!rows.length) {
@@ -443,7 +462,7 @@ export async function tryHandleStaffOpsCommand(params: {
 
   if (
     (parsed.action === 'approve' || parsed.action === 'reject') &&
-    !canApproveTasks(toSession(params.actor))
+    !canApproveTasks(user)
   ) {
     return {
       handled: true,
