@@ -1216,7 +1216,7 @@ export default {
         item: 'Item',
         ordered: 'Wetin dem order',
         dispatch: 'Wetin dispatch hand over',
-        customer: 'Wetin customer receive',
+        customer: 'Customer confirmation',
         waitingBoth: 'We dey wait for dispatch and customer report',
         waitingDispatch: 'We dey wait for dispatch report',
         waitingCustomer: 'We dey wait for customer confirmation',

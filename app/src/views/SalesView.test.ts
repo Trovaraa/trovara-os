@@ -89,6 +89,7 @@ describe('Sales delivery verification', () => {
 
     const view = await openSales()
     const section = view.get('section[aria-labelledby="delivery-verification-dispatch-order"]')
+    expect(section.findAll('thead th').at(-1)?.text()).toContain('Customer confirmation')
     expect(section.get('[role="status"]').text()).toBe('Awaiting dispatch handoff')
     const record = section.get('button')
     ;(record.element as HTMLButtonElement).focus()

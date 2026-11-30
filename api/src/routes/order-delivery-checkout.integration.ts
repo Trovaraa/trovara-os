@@ -26,11 +26,17 @@ const orderId = randomUUID()
 const pendingOrderId = randomUUID()
 const deliveredOrderId = randomUUID()
 const concurrentOrderId = randomUUID()
+const confirmationOrderId = randomUUID()
+const emptyOrderId = randomUUID()
 const plantain = { orderItemId: randomUUID(), quantity: 2 }
 const tomatoes = { orderItemId: randomUUID(), quantity: 3 }
 const egg = { orderItemId: randomUUID(), quantity: 1 }
 const concurrentItem = { orderItemId: randomUUID(), quantity: 1 }
 const deliveryItems = [plantain, tomatoes]
+const confirmationItems = [
+  { orderItemId: randomUUID(), quantity: 2 },
+  { orderItemId: randomUUID(), quantity: 3 },
+]
 
 function authHeaders(token: string, sessionCookie: string, csrfCookie: string) {
   const csrf = generateCsrfToken()
@@ -64,6 +70,8 @@ beforeAll(async () => {
     { id: pendingOrderId, status: 'pending' },
     { id: deliveredOrderId, status: 'delivered' },
     { id: concurrentOrderId, status: 'dispatched' },
+    { id: confirmationOrderId, status: 'dispatched' },
+    { id: emptyOrderId, status: 'delivered' },
   ] as const
   await db.insert(orders).values(statuses.map((entry) => ({
     ...entry, farmId, customerContactId: contactId, customerName: 'Fixture customer',
@@ -74,6 +82,9 @@ beforeAll(async () => {
     { id: tomatoes.orderItemId, orderId, productName: 'Tomatoes', quantity: tomatoes.quantity, unit: 'kg' },
     { id: egg.orderItemId, orderId: deliveredOrderId, productName: 'Egg', quantity: egg.quantity },
     { id: concurrentItem.orderItemId, orderId: concurrentOrderId, productName: 'Banana', quantity: concurrentItem.quantity },
+    ...confirmationItems.map(({ orderItemId: id, quantity }) => ({
+      id, orderId: confirmationOrderId, productName: 'Mango', quantity,
+    })),
   ])
   staff = authHeaders(await createSession(ownerId), SESSION_COOKIE, CSRF_COOKIE)
   fieldWorker = authHeaders(await createSession(fieldWorkerId), SESSION_COOKIE, CSRF_COOKIE)
@@ -86,9 +97,13 @@ const staffPath = `/api/sales/${orderId}/delivery-handoff`
 const buyerPath = `/shop/orders/${orderId}/delivery-receipt`
 
 function submit(path: string, items: typeof deliveryItems, auth?: HeadersInit) {
+  return post(path, { items }, auth)
+}
+
+function post(path: string, body: unknown, auth?: HeadersInit) {
   const headers = new Headers(auth)
   headers.set('Content-Type', 'application/json')
-  return app.request(path, { method: 'POST', headers, body: JSON.stringify({ items }) })
+  return app.request(path, { method: 'POST', headers, body: JSON.stringify(body) })
 }
 
 it('requires staff permissions, farm scope, customer ownership and CSRF', async () => {
@@ -142,6 +157,7 @@ it('compares independent reports by line, preserves quantities and exposes no re
   expect(repeatedReceipt.status).toBe(200)
   expect(await repeatedReceipt.json()).toEqual({ deliveryVerification: receiptOnly })
   expect((await submit(buyerPath, deliveryItems, buyer)).status).toBe(409)
+  expect((await post(buyerPath, { confirmed: true }, buyer)).status).toBe(409)
 
   for (const [path, auth, deliveryVerification] of [['/shop/orders', buyer, receiptOnly], ['/api/sales', staff, both]] as const) {
     const list = await (await app.request(path, { headers: auth })).json()
@@ -158,12 +174,59 @@ it('compares independent reports by line, preserves quantities and exposes no re
 })
 
 it('allows an existing delivered order to be reported by the customer first', async () => {
-  const result = await submit(`/shop/orders/${deliveredOrderId}/delivery-receipt`, [egg], buyer)
+  const path = `/shop/orders/${deliveredOrderId}/delivery-receipt`
+  const result = await submit(path, [egg], buyer)
   expect(result.status).toBe(200)
-  expect(await result.json()).toEqual({
+  const original = await result.json()
+  expect(original).toEqual({
     deliveryVerification: { dispatch: null, customer: { recordedAt: expect.any(String), items: [egg] } },
   })
+  const confirmed = await post(path, { confirmed: true }, buyer)
+  expect(confirmed.status).toBe(200)
+  expect(await confirmed.json()).toEqual(original)
   expect((await submit(`/api/sales/${deliveredOrderId}/delivery-handoff`, [egg], staff)).status).toBe(200)
+})
+
+it('records the original quantities on Yes even when dispatch reports a mismatch', async () => {
+  const path = `/shop/orders/${confirmationOrderId}/delivery-receipt`
+  const dispatched = confirmationItems.map((item) => ({ ...item, quantity: 0 }))
+  expect((await submit(`/api/sales/${confirmationOrderId}/delivery-handoff`, dispatched, staff)).status).toBe(200)
+  expect((await post(path, { confirmed: true }, { Cookie: buyer.Cookie })).status).toBe(403)
+  expect((await post(path, { confirmed: true }, otherBuyer)).status).toBe(404)
+
+  const response = await post(path, { confirmed: true }, buyer)
+  expect(response.status).toBe(200)
+  const receipt = await response.json()
+  expect(receipt).toEqual({ deliveryVerification: {
+    dispatch: null,
+    customer: { recordedAt: expect.any(String), items: expect.arrayContaining(confirmationItems) },
+  } })
+  expect(receipt.deliveryVerification.customer.items).toHaveLength(confirmationItems.length)
+  const retry = await post(path, { confirmed: true }, buyer)
+  expect(retry.status).toBe(200)
+  expect(await retry.json()).toEqual(receipt)
+
+  const list = await (await app.request('/api/sales', { headers: staff })).json()
+  expect(list.orders).toContainEqual(expect.objectContaining({
+    id: confirmationOrderId,
+    status: 'dispatched', paymentStatus: 'paid',
+    deliveryVerification: {
+      dispatch: { recordedAt: expect.any(String), items: dispatched },
+      customer: receipt.deliveryVerification.customer,
+    },
+  }))
+})
+
+it('rejects invalid confirmation bodies and an affirmative response for an order without items', async () => {
+  const path = `/shop/orders/${concurrentOrderId}/delivery-receipt`
+  for (const body of [{ confirmed: false }, { confirmed: 'true' }, { confirmed: true, items: [concurrentItem] }, { confirmed: true, extra: true }, {}]) {
+    expect((await post(path, body, buyer)).status).toBe(400)
+  }
+  const empty = await post(`/shop/orders/${emptyOrderId}/delivery-receipt`, { confirmed: true }, buyer)
+  expect(empty.status).toBe(400)
+  expect(await empty.json()).toEqual({ error: 'This order has no items to confirm.' })
+  expect((await post(`/shop/orders/${pendingOrderId}/delivery-receipt`, { confirmed: true }, buyer)).status).toBe(409)
+  expect(await db.select().from(orderDeliveryReports).where(eq(orderDeliveryReports.orderId, emptyOrderId))).toEqual([])
 })
 
 it('serializes concurrent submissions for the same report', async () => {

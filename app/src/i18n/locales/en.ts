@@ -1308,7 +1308,7 @@ export default {
         item: 'Item',
         ordered: 'Ordered',
         dispatch: 'Dispatch handoff',
-        customer: 'Customer receipt',
+        customer: 'Customer confirmation',
         waitingBoth: 'Awaiting dispatch and customer reports',
         waitingDispatch: 'Awaiting dispatch handoff',
         waitingCustomer: 'Awaiting customer confirmation',

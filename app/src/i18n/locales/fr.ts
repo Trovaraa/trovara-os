@@ -1288,7 +1288,7 @@ export default {
         item: 'Article',
         ordered: 'Commandé',
         dispatch: 'Remise par le livreur',
-        customer: 'Réception par le client',
+        customer: 'Confirmation du client',
         waitingBoth: 'Rapports du livreur et du client en attente',
         waitingDispatch: 'Remise par le livreur en attente',
         waitingCustomer: 'Confirmation du client en attente',

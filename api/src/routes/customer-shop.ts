@@ -35,7 +35,7 @@ import {
 } from '../lib/customer-orders.js'
 import { orderReference } from '../lib/customer-cart.js'
 import {
-  deliveryReportSchema,
+  customerDeliveryReceiptSchema,
   deliveryVerificationsForOrders,
   emptyDeliveryVerification,
   recordDeliveryReport,
@@ -922,7 +922,7 @@ customerShopRoutes.post(
     await next()
   },
   zValidator('param', z.object({ id: z.uuid() })),
-  zValidator('json', deliveryReportSchema),
+  zValidator('json', customerDeliveryReceiptSchema),
   async (c) => {
     const account = await currentCustomer(c)
     if (!account) return c.json({ error: 'Sign in required.' }, 401)
@@ -931,7 +931,7 @@ customerShopRoutes.post(
       farmId: account.farmId,
       side: 'customer',
       actorId: account.id,
-      items: c.req.valid('json').items,
+      ...c.req.valid('json'),
     })
     c.header('Cache-Control', 'no-store')
     if (result.error) return c.json({ error: result.error }, result.status)

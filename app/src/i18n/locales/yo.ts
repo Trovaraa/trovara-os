@@ -1215,7 +1215,7 @@ export default {
         item: 'Ọjà',
         ordered: 'Tí a pa láṣẹ',
         dispatch: 'Tí olùfijiṣẹ́ fi fún',
-        customer: 'Tí oníbàárà rí gbà',
+        customer: 'Ìmúdájú oníbàárà',
         waitingBoth: 'À ń dúró de ìròyìn olùfijiṣẹ́ àti oníbàárà',
         waitingDispatch: 'À ń dúró de ìròyìn olùfijiṣẹ́',
         waitingCustomer: 'À ń dúró de ìmúdájú oníbàárà',

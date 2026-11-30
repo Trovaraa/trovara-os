@@ -13,6 +13,11 @@ export const deliveryReportSchema = z.strictObject({
   ),
 })
 
+export const customerDeliveryReceiptSchema = z.union([
+  z.strictObject({ confirmed: z.literal(true) }),
+  deliveryReportSchema,
+])
+
 type DeliveryReportItems = z.infer<typeof deliveryReportSchema>['items']
 type DeliveryReport = { recordedAt: Date; items: DeliveryReportItems }
 type DeliveryVerification = {
@@ -55,12 +60,14 @@ export async function deliveryVerificationsForOrders(orderIds: string[], side?: 
 type RecordDeliveryReportInput = {
   orderId: string
   farmId: string
-  side: DeliveryReportRow['side']
   actorId: string
-  items: DeliveryReportItems
-}
+} & (
+  | { side: 'dispatch'; items: DeliveryReportItems }
+  | ({ side: 'customer' } & z.infer<typeof customerDeliveryReceiptSchema>)
+)
 
-export async function recordDeliveryReport({ orderId, farmId, side, actorId, items }: RecordDeliveryReportInput) {
+export async function recordDeliveryReport(input: RecordDeliveryReportInput) {
+  const { orderId, farmId, side, actorId } = input
   return db.transaction(async (tx) => {
     // Serializes the two reporters and protects the eligibility check from concurrent status changes.
     const [order] = await tx.select({
@@ -92,6 +99,18 @@ export async function recordDeliveryReport({ orderId, farmId, side, actorId, ite
       ))
     const deliveryVerification = groupReports(reportRows).get(order.id) ?? { ...emptyDeliveryVerification }
     const previous = deliveryVerification[side]
+    if (!previous && order.status !== 'dispatched' && order.status !== 'delivered') {
+      return { status: 409, error: 'The order must be dispatched to record delivery quantities.' } as const
+    }
+
+    // A full receipt confirms the original order lines, even if dispatch reported different quantities.
+    const lines = 'confirmed' in input || !previous
+      ? await tx.select({ orderItemId: orderItems.id, quantity: orderItems.quantity }).from(orderItems)
+        .where(eq(orderItems.orderId, order.id))
+      : []
+    const items = 'items' in input ? input.items : lines
+    if (!items.length) return { status: 400, error: 'This order has no items to confirm.' } as const
+
     if (previous) {
       const quantities = new Map(items.map(({ orderItemId, quantity }) => [orderItemId, quantity]))
       if (items.length === previous.items.length && previous.items.every(
@@ -102,13 +121,7 @@ export async function recordDeliveryReport({ orderId, farmId, side, actorId, ite
       return { status: 409, error: 'This delivery report has already been recorded.' } as const
     }
 
-    if (order.status !== 'dispatched' && order.status !== 'delivered') {
-      return { status: 409, error: 'The order must be dispatched to record delivery quantities.' } as const
-    }
-
-    const lines = await tx.select({ id: orderItems.id }).from(orderItems)
-      .where(eq(orderItems.orderId, order.id))
-    const lineIds = new Set(lines.map(({ id }) => id))
+    const lineIds = new Set(lines.map(({ orderItemId }) => orderItemId))
     if (lineIds.size !== items.length || !items.every(({ orderItemId }) => lineIds.has(orderItemId))) {
       return { status: 400, error: 'Include a quantity for every item on this order.' } as const
     }
