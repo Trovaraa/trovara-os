@@ -245,7 +245,7 @@ export type TelegramUpdate = {
   message?: {
     message_id: number
     from?: { id: number; first_name?: string; username?: string }
-    chat: { id: number }
+    chat: { id: number; type?: string }
     text?: string
     caption?: string
     contact?: { phone_number: string; user_id?: number }
@@ -258,7 +258,7 @@ export type TelegramUpdate = {
     from?: { id: number; first_name?: string; username?: string }
     message?: {
       message_id: number
-      chat: { id: number }
+      chat: { id: number; type?: string }
       text?: string
     }
     data?: string

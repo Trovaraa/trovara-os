@@ -562,6 +562,7 @@ async function persistAndNotify(args: {
     notifyRolesTelegram(args.farmId, roles, message, {
       reason: 'advisory_recommendation',
       kind: 'advisory',
+      recipientPermission: 'advisory.use',
     }),
     notifyRoles(args.farmId, roles, message, {
       reason: 'advisory_recommendation',

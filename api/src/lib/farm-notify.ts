@@ -1,13 +1,16 @@
-import { and, desc, eq, inArray, isNotNull, or } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, or, sql } from 'drizzle-orm'
 import { db } from '../db/index.js'
 import { farmEvents, users } from '../db/schema.js'
 import type { UserRole } from '../db/schema.js'
-import { ORDER_ALERT_ALWAYS_ROLES, WORKER_ALERT_ALWAYS_ROLES } from './rbac.js'
+import { hasPermission, ORDER_ALERT_ALWAYS_ROLES, WORKER_ALERT_ALWAYS_ROLES } from './rbac.js'
 import { recordFarmEvent } from './farm-events.js'
+import { resolveActiveTelegramLink } from './butler-link-codes.js'
 import { toViewerLocale } from './content-locale.js'
 import { resolveStaffReplyLocale, type ReplyLocale } from './reply-locale.js'
 import { isWhatsAppConfigured, sendWhatsAppText } from './whatsapp-meta.js'
 import { sendTelegramMessage } from './telegram.js'
+import { resolveTelegramStaffUser, type TelegramStaffUser } from './telegram-staff.js'
+import type { PermissionKey } from './permissions.js'
 
 type NotifyRecipient = {
   id: string
@@ -21,6 +24,8 @@ type NotifyOpts = {
   kind?: string
   replyMarkup?: Record<string, unknown>
 }
+
+type TelegramRoleNotifyOpts = NotifyOpts & { recipientPermission?: PermissionKey }
 
 /**
  * What a per-recipient renderer receives. `locale` is the normalized language to
@@ -171,68 +176,57 @@ export async function notifyRoles(
   return { notified }
 }
 
-/**
- * Send a Telegram alert to every user on the farm holding one of `roles`.
- * Uses Telegram chat links stored in farm_events (entityType: telegram_link).
- * Pass a renderer as `message` to send each recipient their preferred_locale;
- * it runs once per distinct language, not once per recipient.
- */
-export async function notifyRolesTelegram(
+async function notifyPrivateTelegramRecipients(
   farmId: string,
-  roles: UserRole[],
-  message: MessageInput,
-  opts?: NotifyOpts,
+  recipients: NotifyRecipient[],
+  resolve: ReturnType<typeof createMessageResolver>,
+  canReceive: (user: TelegramStaffUser, linked: typeof users.$inferSelect) => boolean,
+  opts: NotifyOpts = {},
 ): Promise<{ notified: number }> {
-  if (roles.length === 0) return { notified: 0 }
-
-  const recipients = await db
-    .select({
-      id: users.id,
-      phone: users.phone,
-      preferredLocale: users.preferredLocale,
-    })
-    .from(users)
-    .where(and(eq(users.farmId, farmId), inArray(users.role, roles)))
   if (!recipients.length) return { notified: 0 }
-
-  const resolve = createMessageResolver(message)
-  const byId = new Map(recipients.map((r) => [r.id, r]))
-
+  const recipientIds = new Set(recipients.map(({ id }) => id))
   const links = await db
-    .select()
+    .select({ entityId: farmEvents.entityId, afterValue: farmEvents.afterValue })
     .from(farmEvents)
-    .where(and(eq(farmEvents.farmId, farmId), eq(farmEvents.entityType, 'telegram_link')))
-    .orderBy(desc(farmEvents.createdAt))
+    .where(and(
+      eq(farmEvents.farmId, farmId),
+      eq(farmEvents.entityType, 'telegram_link'),
+      inArray(sql<string>`${farmEvents.afterValue}->>'userId'`, [...recipientIds]),
+    ))
+    .orderBy(desc(farmEvents.createdAt), desc(farmEvents.id))
 
-  const recipientIds = new Set(recipients.map((r) => r.id))
   const seen = new Set<string>()
   let notified = 0
 
   for (const link of links) {
-    const v = link.afterValue as { userId?: string; chatId?: number } | null
-    if (!v?.userId || !v.chatId || !recipientIds.has(v.userId) || seen.has(v.userId)) continue
-    seen.add(v.userId)
-    const recipient = byId.get(v.userId)
-    if (!recipient) continue
-    const text = await resolve(recipient.preferredLocale)
-    if (text === null) continue
+    const value = link.afterValue as { userId?: string; chatId?: number } | null
+    const userId = value?.userId
+    const chatId = value?.chatId
+    if (!userId || !recipientIds.has(userId) || seen.has(userId)) continue
+    // Stop at the newest link for this recipient, including a revoked or replaced chat.
+    seen.add(userId)
+    if (typeof chatId !== 'number' || !Number.isSafeInteger(chatId) || chatId <= 0 || link.entityId !== String(chatId)) continue
     try {
-      await sendTelegramMessage(v.chatId, text, {
-        replyMarkup: opts?.replyMarkup,
-      })
+      const linked = await resolveActiveTelegramLink(chatId)
+      if (!linked?.active || linked.id !== userId || linked.farmId !== farmId) continue
+      const recipient = await resolveTelegramStaffUser(linked)
+      if (!canReceive(recipient, linked)) continue
+      const text = await resolve(recipient.preferredLocale)
+      if (text === null) continue
+      await sendTelegramMessage(chatId, text, { replyMarkup: opts.replyMarkup })
       notified += 1
       await recordFarmEvent({
         farmId,
-        actorUserId: opts?.actorUserId,
+        actorUserId: opts.actorUserId,
         entityType: 'telegram_message',
-        entityId: `alert-${Date.now()}-${v.chatId}`,
+        entityId: `alert-${Date.now()}-${chatId}`,
         eventType: 'other',
         source: 'butler',
         afterValue: { text, role: 'assistant' },
         metadata: {
           direction: 'outbound',
-          kind: opts?.kind ?? 'role_alert',
-          reason: opts?.reason ?? null,
+          kind: opts.kind ?? 'role_alert',
+          reason: opts.reason ?? null,
         },
       })
     } catch {
@@ -241,6 +235,27 @@ export async function notifyRolesTelegram(
   }
 
   return { notified }
+}
+
+/** Send a role alert to active staff with a verified private Telegram link. */
+export async function notifyRolesTelegram(
+  farmId: string,
+  roles: UserRole[],
+  message: MessageInput,
+  opts?: TelegramRoleNotifyOpts,
+): Promise<{ notified: number }> {
+  if (roles.length === 0) return { notified: 0 }
+  const recipients = await db
+    .select({ id: users.id, phone: users.phone, preferredLocale: users.preferredLocale })
+    .from(users)
+    .where(and(eq(users.farmId, farmId), eq(users.active, true), inArray(users.role, roles)))
+  return notifyPrivateTelegramRecipients(
+    farmId,
+    recipients,
+    createMessageResolver(message),
+    (user) => roles.includes(user.role) && (!opts?.recipientPermission || hasPermission(user, opts.recipientPermission)),
+    opts,
+  )
 }
 
 /**
@@ -314,53 +329,15 @@ export async function notifyOrderAlertStaffTelegram(
   opts?: NotifyOpts,
 ): Promise<{ notified: number }> {
   const recipients = await listOrderAlertRecipients(farmId)
-  if (!recipients.length) return { notified: 0 }
-
-  const resolve = createMessageResolver(message)
-  const byId = new Map(recipients.map((r) => [r.id, r]))
-  const links = await db
-    .select()
-    .from(farmEvents)
-    .where(and(eq(farmEvents.farmId, farmId), eq(farmEvents.entityType, 'telegram_link')))
-    .orderBy(desc(farmEvents.createdAt))
-
-  const recipientIds = new Set(recipients.map((r) => r.id))
-  const seen = new Set<string>()
-  let notified = 0
-
-  for (const link of links) {
-    const v = link.afterValue as { userId?: string; chatId?: number } | null
-    if (!v?.userId || !v.chatId || !recipientIds.has(v.userId) || seen.has(v.userId)) continue
-    seen.add(v.userId)
-    const recipient = byId.get(v.userId)
-    if (!recipient) continue
-    const text = await resolve(recipient.preferredLocale)
-    if (text === null) continue
-    try {
-      await sendTelegramMessage(v.chatId, text, {
-        replyMarkup: opts?.replyMarkup,
-      })
-      notified += 1
-      await recordFarmEvent({
-        farmId,
-        actorUserId: opts?.actorUserId,
-        entityType: 'telegram_message',
-        entityId: `alert-${Date.now()}-${v.chatId}`,
-        eventType: 'other',
-        source: 'butler',
-        afterValue: { text, role: 'assistant' },
-        metadata: {
-          direction: 'outbound',
-          kind: opts?.kind ?? 'order_alert',
-          reason: opts?.reason ?? null,
-        },
-      })
-    } catch {
-      // best-effort
-    }
-  }
-
-  return { notified }
+  return notifyPrivateTelegramRecipients(
+    farmId,
+    recipients,
+    createMessageResolver(message),
+    (user, linked) =>
+      (ORDER_ALERT_ALWAYS_ROLES.includes(user.role) || (user.role === 'owner' && linked.orderAlertsSubscribed)) &&
+      hasPermission(user, 'orders.read') && hasPermission(user, 'orders.pii'),
+    { kind: 'order_alert', ...opts },
+  )
 }
 
 /**
@@ -425,59 +402,31 @@ export async function notifyWorkerAlertStaff(
   return { notified }
 }
 
+const workerAlertPermissions = new Map<string, PermissionKey>([
+  ['task_awaiting_approval', 'tasks.approve'],
+  ['attendance_clock_in', 'attendance.roster'],
+  ['field_report', 'tasks.approve'],
+  ['urgent_keyword', 'events.read'],
+  ['urgent_photo', 'events.read'],
+])
+
 export async function notifyWorkerAlertStaffTelegram(
   farmId: string,
   message: MessageInput,
   opts?: NotifyOpts,
 ): Promise<{ notified: number }> {
+  const permission = workerAlertPermissions.get(opts?.reason ?? '')
+  if (!permission) return { notified: 0 }
   const recipients = await listWorkerAlertRecipients(farmId)
-  if (!recipients.length) return { notified: 0 }
-
-  const resolve = createMessageResolver(message)
-  const byId = new Map(recipients.map((r) => [r.id, r]))
-  const links = await db
-    .select()
-    .from(farmEvents)
-    .where(and(eq(farmEvents.farmId, farmId), eq(farmEvents.entityType, 'telegram_link')))
-    .orderBy(desc(farmEvents.createdAt))
-
-  const recipientIds = new Set(recipients.map((r) => r.id))
-  const seen = new Set<string>()
-  let notified = 0
-
-  for (const link of links) {
-    const v = link.afterValue as { userId?: string; chatId?: number } | null
-    if (!v?.userId || !v.chatId || !recipientIds.has(v.userId) || seen.has(v.userId)) continue
-    seen.add(v.userId)
-    const recipient = byId.get(v.userId)
-    if (!recipient) continue
-    const text = await resolve(recipient.preferredLocale)
-    if (text === null) continue
-    try {
-      await sendTelegramMessage(v.chatId, text, {
-        replyMarkup: opts?.replyMarkup,
-      })
-      notified += 1
-      await recordFarmEvent({
-        farmId,
-        actorUserId: opts?.actorUserId,
-        entityType: 'telegram_message',
-        entityId: `alert-${Date.now()}-${v.chatId}`,
-        eventType: 'other',
-        source: 'butler',
-        afterValue: { text, role: 'assistant' },
-        metadata: {
-          direction: 'outbound',
-          kind: opts?.kind ?? 'worker_alert',
-          reason: opts?.reason ?? null,
-        },
-      })
-    } catch {
-      // best-effort
-    }
-  }
-
-  return { notified }
+  return notifyPrivateTelegramRecipients(
+    farmId,
+    recipients,
+    createMessageResolver(message),
+    (user, linked) =>
+      (WORKER_ALERT_ALWAYS_ROLES.includes(user.role) || (user.role === 'owner' && linked.workerAlertsSubscribed)) &&
+      hasPermission(user, permission),
+    { kind: 'worker_alert', ...opts },
+  )
 }
 
 /** Fire Telegram + WhatsApp worker alerts (best-effort). */
@@ -686,38 +635,14 @@ export async function notifyTaskRejected(params: {
     }
   }
 
-  const links = await db
-    .select()
-    .from(farmEvents)
-    .where(
-      and(eq(farmEvents.farmId, params.farmId), eq(farmEvents.entityType, 'telegram_link')),
-    )
-    .orderBy(desc(farmEvents.createdAt))
-
-  for (const link of links) {
-    const v = link.afterValue as { userId?: string; chatId?: number } | null
-    if (!v?.userId || !v.chatId || v.userId !== worker.id) continue
-    try {
-      await sendTelegramMessage(v.chatId, text)
-      await recordFarmEvent({
-        farmId: params.farmId,
-        actorUserId: params.actorUserId,
-        entityType: 'telegram_message',
-        entityId: `alert-${Date.now()}-${v.chatId}`,
-        eventType: 'other',
-        source: 'butler',
-        afterValue: { text, role: 'assistant' },
-        metadata: {
-          direction: 'outbound',
-          kind: 'task_rejected',
-          reason: 'task_rejected',
-        },
-      })
-    } catch {
-      // best-effort
-    }
-    break
-  }
+  await notifyPrivateTelegramRecipients(
+    params.farmId,
+    [worker],
+    resolve,
+    (user) => hasPermission(user, 'tasks.work_own') ||
+      hasPermission(user, 'tasks.assign') || hasPermission(user, 'tasks.approve'),
+    { actorUserId: params.actorUserId, kind: 'task_rejected', reason: 'task_rejected' },
+  )
 }
 
 /** Alert supervisors (and opted-in owners) when a field worker clocks in. */
@@ -785,7 +710,7 @@ export function notifyOwnerTelegram(
 export function notifySupervisorsTelegram(
   farmId: string,
   message: MessageInput,
-  opts?: { actorUserId?: string; reason?: string },
+  opts?: Pick<TelegramRoleNotifyOpts, 'actorUserId' | 'reason' | 'recipientPermission'>,
 ): Promise<{ notified: number }> {
   return notifyRolesTelegram(farmId, ['supervisor'], message, { ...opts, kind: 'supervisor_alert' })
 }

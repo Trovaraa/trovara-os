@@ -11,7 +11,8 @@ import { voiceNotUnderstoodMessage } from './reply-locale.js'
 import { checkButlerChatRateLimit, checkButlerRateLimit } from './butler-rate-limit.js'
 import { deliverButlerReply, handleTelegramVoiceCommand } from './butler-reply.js'
 import { looksUrgent, notifyWorkerAlertChannels } from './farm-notify.js'
-import { canAssignTasks, canManageOrders } from './rbac.js'
+import { canApproveTasks, canAssignTasks, canManageOrders, hasPermission } from './rbac.js'
+import { resolveTelegramStaffUser, type TelegramStaffUser } from './telegram-staff.js'
 import {
   languageKeyboard,
   tryHandleStaffOrderCommand,
@@ -26,6 +27,7 @@ import type { ContentLocaleMeta } from './task-drafts.js'
 import { processEvidenceValue } from './evidence-store.js'
 import { formatHandoverProgressText, getHandoverProgress } from './handover-templates.js'
 import {
+  getLatestPendingDraft,
   markTelegramUpdateProcessed,
   wasTelegramUpdateProcessed,
 } from './task-drafts.js'
@@ -95,29 +97,8 @@ const BOT_KEY = 'staff'
 
 type DbUser = typeof users.$inferSelect
 
-function toSessionUser(u: DbUser): SessionUser {
-  return {
-    id: u.id,
-    farmId: u.farmId,
-    email: u.email,
-    name: u.name,
-    role: u.role,
-    mustChangePassword: u.mustChangePassword,
-  }
-}
-
 function normalizePhone(raw: string): string {
   return raw.replace(/\D/g, '')
-}
-
-function toActor(u: DbUser) {
-  return {
-    id: u.id,
-    farmId: u.farmId,
-    role: u.role,
-    name: u.name,
-    preferredLocale: u.preferredLocale,
-  }
 }
 
 /**
@@ -126,7 +107,7 @@ function toActor(u: DbUser) {
  * text" rather than a claim that the text is already English. Never throws or
  * blocks the worker's write.
  */
-function canonicalForStorage(text: string, dbUser: DbUser): Promise<CanonicalResult> {
+function canonicalForStorage(text: string, dbUser: Pick<TelegramStaffUser, 'farmId' | 'preferredLocale'>): Promise<CanonicalResult> {
   return toCanonicalEnglish({
     text,
     farmId: dbUser.farmId,
@@ -153,7 +134,7 @@ type OpsNotePrep = {
  * `noteLocale` is the outcome of that normalization so the task row records
  * whether the English is final or still pending a retry.
  */
-async function withEnglishOpsNote(text: string, dbUser: DbUser): Promise<OpsNotePrep> {
+async function withEnglishOpsNote(text: string, dbUser: TelegramStaffUser): Promise<OpsNotePrep> {
   const identity: OpsNotePrep = { text, restoreReply: (reply: string) => reply }
   const trimmed = text.trim()
   const note = trimmed.match(OPS_NOTE)?.[1]
@@ -235,7 +216,11 @@ async function tryLinkWithCode(chatId: number, code: string): Promise<boolean> {
 }
 
 async function handleHandoverCommand(user: SessionUser, chatId: number) {
-  if (!canAssignTasks(user)) {
+  if (!canAssignTasks(user) && !canApproveTasks(user)) {
+    if (!hasPermission(user, 'tasks.work_own')) {
+      await sendTelegramMessage(chatId, 'Your Trovara OS permissions do not allow access to these tasks.')
+      return
+    }
     const assigned = await db
       .select({
         id: tasks.id,
@@ -317,7 +302,7 @@ const isLanguageCommand = (text: string) =>
   text === '/language' || text.toLowerCase() === 'language'
 
 async function handleLinkedText(
-  dbUser: DbUser,
+  dbUser: TelegramStaffUser,
   chatId: number,
   messageId: number,
   text: string,
@@ -345,7 +330,7 @@ async function handleLinkedText(
 }
 
 async function handleLinkedTextInner(
-  dbUser: DbUser,
+  dbUser: TelegramStaffUser,
   chatId: number,
   messageId: number,
   text: string,
@@ -355,7 +340,7 @@ async function handleLinkedTextInner(
     canonical?: CanonicalResult
   },
 ) {
-  const user = toSessionUser(dbUser)
+  const user = dbUser
   const locale = staffLocale(dbUser.preferredLocale)
 
   // Allow re-link / switch account even when this chat is already connected.
@@ -439,7 +424,7 @@ async function handleLinkedTextInner(
 
   const opsText = await withEnglishOpsNote(text, dbUser)
   const opsCmd = await tryHandleStaffOpsCommand({
-    actor: toActor(dbUser),
+    actor: user,
     text: opsText.text,
     noteLocale: opsText.noteLocale,
   })
@@ -452,8 +437,11 @@ async function handleLinkedTextInner(
 
   if (canManageOrders(user)) {
     const orderCmd = await tryHandleStaffOrderCommand({
-      actor: toActor(dbUser),
+      actor: user,
       text,
+      orderPicker: user.role === 'field_worker' || !hasPermission(user, 'orders.read')
+        ? 'hidden'
+        : !hasPermission(user, 'orders.pii') ? 'redacted' : undefined,
     })
     if (orderCmd.handled) {
       await sendTelegramMessage(chatId, orderCmd.reply ?? 'Done.', {
@@ -529,6 +517,16 @@ async function handleLinkedTextInner(
     return
   }
 
+  if (await handleTelegramVoiceCommand(user, chatId, text)) return
+
+  if (!hasPermission(user, 'ai.use')) {
+    await sendTelegramMessage(chatId, 'Your Trovara OS permissions do not allow AI chat.')
+    return
+  }
+  if (/^(?:brief|briefing|today|bref)$/i.test(text.trim()) && !hasPermission(user, 'ai.briefing')) {
+    await sendTelegramMessage(chatId, 'Your Trovara OS permissions do not allow AI briefings.')
+    return
+  }
   // One normalization for everything this message stores: the chat log and the
   // supervisor alert read the English, the Butler reply keeps the worker's words.
   const canonical = opts?.canonical ?? (await canonicalForStorage(text, dbUser))
@@ -548,8 +546,6 @@ async function handleLinkedTextInner(
       },
     })
   }
-
-  if (await handleTelegramVoiceCommand(user, chatId, text)) return
 
   const reply = await answerText(user, text, ENTITY, dbUser.preferredLocale)
   await deliverButlerReply({
@@ -571,16 +567,32 @@ async function handleLinkedTextInner(
   }
 }
 
-async function handlePhoto(dbUser: DbUser, chatId: number, msg: NonNullable<TelegramUpdate['message']>) {
+async function handlePhoto(dbUser: TelegramStaffUser, chatId: number, msg: NonNullable<TelegramUpdate['message']>) {
   if (!checkButlerRateLimit(dbUser.id)) {
     await sendTelegramMessage(chatId, BUTLER_RATE_LIMIT_MSG)
     return
   }
 
-  const user = toSessionUser(dbUser)
+  const user = dbUser
   const caption = msg.caption?.trim() ?? ''
   const fileId = msg.photo?.[msg.photo.length - 1]?.file_id
   if (!fileId) return
+
+  const canDiagnose = hasPermission(user, 'ai.use') && hasPermission(user, 'ai.diagnose')
+  const deliveryPhoto = user.role !== 'field_worker'
+    && canManageOrders(user) && /(?:delivered|deliver)\s+\S+/i.test(caption)
+  const taskPhoto = (canAssignTasks(user) || canApproveTasks(user) || hasPermission(user, 'tasks.work_own'))
+    && /^(?:done|complete|finish|start|taskstart)\b/i.test(caption)
+  const lotDraft = await getLatestPendingDraft(user.id, 'enrich_lot')
+  const attachToLot = lotDraft?.farmId === user.farmId
+    && lotDraft.channel === 'telegram' && lotDraft.externalChatId === String(chatId)
+  if (!canDiagnose && !deliveryPhoto && !taskPhoto && !attachToLot) {
+    await sendTelegramMessage(chatId, 'Your Trovara OS permissions do not allow AI photo diagnosis.')
+    return
+  }
+
+  let photo: Promise<string> | undefined
+  const loadPhoto = () => photo ??= downloadTelegramFile(fileId)
 
   const canonicalCaption = caption ? await canonicalForStorage(caption, dbUser) : null
 
@@ -603,25 +615,26 @@ async function handlePhoto(dbUser: DbUser, chatId: number, msg: NonNullable<Tele
     },
   })
 
-  try {
-    const dataUrl = await downloadTelegramFile(fileId)
-    const attached = await attachPhotoToLotEnrichDraft(user, dataUrl)
-    if (attached.ok) {
-      await sendTelegramMessage(chatId, 'Photo attached to lot draft. Confirm to save.', {
-        replyMarkup: confirmCancelKeyboard(attached.draftId),
-      })
-      return
+  if (attachToLot) {
+    try {
+      const attached = await attachPhotoToLotEnrichDraft(user, await loadPhoto())
+      if (attached.ok) {
+        await sendTelegramMessage(chatId, 'Photo attached to lot draft. Confirm to save.', {
+          replyMarkup: confirmCancelKeyboard(attached.draftId),
+        })
+        return
+      }
+    } catch {
+      // Fall through to other authorized caption handlers.
     }
-  } catch {
-    // Fall through — other caption handlers may still apply.
   }
 
-  if (canManageOrders(user) && /(?:delivered|deliver)\s+\S+/i.test(caption)) {
+  if (deliveryPhoto) {
     try {
-      const dataUrl = await downloadTelegramFile(fileId)
+      const dataUrl = await loadPhoto()
       const photoUrl = await processEvidenceValue(user.farmId, dataUrl)
       const orderCmd = await tryHandleStaffOrderCommand({
-        actor: toActor(dbUser),
+        actor: user,
         text: caption,
         deliveryPhotoUrl: photoUrl,
       })
@@ -635,15 +648,14 @@ async function handlePhoto(dbUser: DbUser, chatId: number, msg: NonNullable<Tele
     }
   }
 
-  if (/^(?:done|complete|finish|start|taskstart)\b/i.test(caption)) {
+  if (taskPhoto) {
     try {
-      const dataUrl = await downloadTelegramFile(fileId)
-      const photoUrl = await processEvidenceValue(user.farmId, dataUrl)
+      const dataUrl = await loadPhoto()
       const opsText = await withEnglishOpsNote(caption, dbUser)
       const opsCmd = await tryHandleStaffOpsCommand({
-        actor: toActor(dbUser),
+        actor: user,
         text: opsText.text,
-        photoUrl,
+        photoUrl: dataUrl,
         noteLocale: opsText.noteLocale,
       })
       if (opsCmd.handled) {
@@ -658,9 +670,14 @@ async function handlePhoto(dbUser: DbUser, chatId: number, msg: NonNullable<Tele
     }
   }
 
+  if (!canDiagnose) {
+    await sendTelegramMessage(chatId, 'Your Trovara OS permissions do not allow AI photo diagnosis.')
+    return
+  }
+
   let reply: string
   try {
-    const dataUrl = await downloadTelegramFile(fileId)
+    const dataUrl = await loadPhoto()
     reply = await answerPhoto(caption, dataUrl, dbUser.preferredLocale)
   } catch {
     reply = 'I could not open that photo. Please resend a clear, well-lit picture of the plant or animal.'
@@ -686,13 +703,17 @@ async function handlePhoto(dbUser: DbUser, chatId: number, msg: NonNullable<Tele
   }
 }
 
-async function handleVoice(dbUser: DbUser, chatId: number, msg: NonNullable<TelegramUpdate['message']>) {
+async function handleVoice(dbUser: TelegramStaffUser, chatId: number, msg: NonNullable<TelegramUpdate['message']>) {
   if (!checkButlerRateLimit(dbUser.id)) {
     await sendTelegramMessage(chatId, BUTLER_RATE_LIMIT_MSG)
     return
   }
 
-  const user = toSessionUser(dbUser)
+  const user = dbUser
+  if (!hasPermission(user, 'ai.use')) {
+    await sendTelegramMessage(chatId, 'Your Trovara OS permissions do not allow voice transcription. You can type your command.')
+    return
+  }
   const fileId = msg.voice?.file_id ?? msg.audio?.file_id
   if (!fileId) return
 
@@ -739,6 +760,13 @@ async function handleVoice(dbUser: DbUser, chatId: number, msg: NonNullable<Tele
 
 /** Process a single Telegram update (used by both webhook and polling). */
 export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
+  const callback = update.callback_query
+  const chat = callback ? callback.message?.chat : update.message?.chat
+  const sender = callback ? callback.from : update.message?.from
+  if (chat?.type !== 'private' || !Number.isSafeInteger(chat.id) || chat.id <= 0 || sender?.id !== chat.id) {
+    return
+  }
+
   if (await wasTelegramUpdateProcessed(BOT_KEY, update.update_id)) return
   const claimed = await markTelegramUpdateProcessed(BOT_KEY, update.update_id)
   if (!claimed) return
@@ -752,9 +780,11 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       return
     }
     try {
-      await handleCallbackQuery(linkedUser, update.callback_query)
+      const user = await resolveTelegramStaffUser(linkedUser)
+      await handleCallbackQuery(user, update.callback_query)
     } catch (err) {
       console.error('Telegram callback handling error:', err)
+      await answerTelegramCallbackQuery(update.callback_query.id, 'Could not process this action. Please try again.')
     }
     return
   }
@@ -809,17 +839,19 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
   }
 
   try {
+    const user = await resolveTelegramStaffUser(linkedUser)
     if (msg.voice || msg.audio) {
-      await handleVoice(linkedUser, chatId, msg)
+      await handleVoice(user, chatId, msg)
     } else if (msg.photo?.length) {
-      await handlePhoto(linkedUser, chatId, msg)
+      await handlePhoto(user, chatId, msg)
     } else if (msg.text) {
-      await handleLinkedText(linkedUser, chatId, msg.message_id, msg.text.trim())
+      await handleLinkedText(user, chatId, msg.message_id, msg.text.trim())
     } else {
       await sendTelegramMessage(chatId, 'I can read text, voice notes and photos. Send any of those.')
     }
   } catch (err) {
     console.error('Telegram update handling error:', err)
+    await sendTelegramMessage(chatId, 'Could not process your request. Please try again.')
   }
 }
 

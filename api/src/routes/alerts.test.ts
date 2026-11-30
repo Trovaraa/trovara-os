@@ -1,8 +1,11 @@
 import { Hono } from 'hono'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { UserRole } from '../db/schema.js'
+import { SYSTEM_ROLE_TEMPLATES } from '../lib/permissions.js'
 import type { ProactiveAlert } from '../lib/proactive-alerts.js'
 
 type Row = Record<string, unknown>
+type TelegramLink = { entityId: string; afterValue: { userId: string; chatId: number } }
 
 describe('custom-role alert authorization', () => {
   it.each(['/run-proactive', '/evening-digest', '/run-health-snapshot', '/run-health-sla'])('blocks %s before sending or running anything', async path => {
@@ -27,17 +30,17 @@ let farmRows: Row[] = []
 let farmLookupError: Error | null = null
 let notifyRecipientRows: Row[] = []
 let criticalRecipientRows: Row[] = []
-let telegramLinkRows: Row[] = []
+let telegramLinkRows: TelegramLink[] = []
 const executeAlertRun = vi.fn(async () => [{ run_key: 'claimed' }])
 
 /**
  * Route the fake query by the columns it selects: `{ name }` is the farms
  * lookup, anything with `email` is the critical-alert owner list, anything with
- * `id` is a notify fan-out, and a bare `select()` reads telegram_link rows.
+ * `id` is a notify fan-out, and `entityId` plus `afterValue` reads telegram_link rows.
  */
 function rowsFor(columns?: Record<string, unknown>): Row[] {
   const keys = Object.keys(columns ?? {})
-  if (keys.length === 0) return telegramLinkRows
+  if (keys.includes('entityId') && keys.includes('afterValue')) return telegramLinkRows
   if (keys.includes('name') || keys.includes('healthSlaAlertsEnabled')) {
     if (farmLookupError) throw farmLookupError
     return farmRows
@@ -155,6 +158,20 @@ vi.mock('../lib/telegram.js', () => ({
     sendTelegramMessage(chatId, text, opts),
 }))
 
+vi.mock('../lib/butler-link-codes.js', () => ({
+  resolveActiveTelegramLink: async (chatId: number) => {
+    const link = telegramLinkRows.find(({ entityId }) => entityId === String(chatId))
+    return notifyRecipientRows.find((user) => user.id === link?.afterValue.userId && user.active)
+  },
+}))
+
+vi.mock('../lib/telegram-staff.js', () => ({
+  resolveTelegramStaffUser: async (user: Row & { role: UserRole }) => ({
+    ...user,
+    permissions: SYSTEM_ROLE_TEMPLATES[user.role].permissions,
+  }),
+}))
+
 vi.mock('../lib/farm-events.js', () => ({
   recordFarmEvent: vi.fn(async () => undefined),
 }))
@@ -214,7 +231,14 @@ function owners(...locales: string[]): Row[] {
     id: `u${i + 1}`,
     phone: `+23480000000${i + 1}`,
     preferredLocale,
+    role: 'owner',
+    farmId: FARM_ID,
+    active: true,
   }))
+}
+
+function privateLink(userId: string, chatId: number): TelegramLink {
+  return { entityId: String(chatId), afterValue: { userId, chatId } }
 }
 
 function criticalOwners(...locales: string[]): Row[] {
@@ -348,7 +372,7 @@ describe('POST /alerts/run-proactive - farm name, not farm id', () => {
   })
 
   it('names the farm on the Telegram channel too', async () => {
-    telegramLinkRows = [{ afterValue: { userId: 'u1', chatId: 501 } }]
+    telegramLinkRows = [privateLink('u1', 501)]
 
     await runProactive()
 
@@ -543,12 +567,12 @@ async function runHealthSla(): Promise<{ status: number; body: Record<string, un
 describe('POST /alerts/run-health-sla', () => {
   it('sends the daily SLA report to linked owners and supervisors on Telegram', async () => {
     notifyRecipientRows = [
-      { id: 'owner-1', phone: '+2348000000001', preferredLocale: 'en' },
-      { id: 'sup-1', phone: '+2348000000002', preferredLocale: 'en' },
+      { id: 'owner-1', phone: '+2348000000001', preferredLocale: 'en', role: 'owner', farmId: FARM_ID, active: true },
+      { id: 'sup-1', phone: '+2348000000002', preferredLocale: 'en', role: 'supervisor', farmId: FARM_ID, active: true },
     ]
     telegramLinkRows = [
-      { afterValue: { userId: 'owner-1', chatId: 111 } },
-      { afterValue: { userId: 'sup-1', chatId: 222 } },
+      privateLink('owner-1', 111),
+      privateLink('sup-1', 222),
     ]
 
     const { status, body } = await runHealthSla()

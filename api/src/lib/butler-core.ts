@@ -83,11 +83,12 @@ export async function recordChatMessage(params: {
   })
 }
 
-async function buildBriefReply(user: SessionUser, locale: ReplyLocale): Promise<string> {
+async function buildBriefReply(user: SessionUser, locale: ReplyLocale, includeActivity: boolean): Promise<string> {
   const context = await buildFarmContext(
     user,
     locale,
     'urgent work, risks, operating guidelines and actions needed today',
+    { includeActivity },
   )
   const { text } = await completeChatHistory(
     buildButlerPrompt(context, { plainText: true, replyLocale: locale }),
@@ -111,6 +112,7 @@ export async function answerText(
   const lower = text.toLowerCase().trim()
   // Staff preferred language wins for the whole butler lifecycle (not message heuristics).
   const locale: ReplyLocale = resolveStaffReplyLocale(localeHint)
+  const includeActivity = entityType === 'telegram_message'
 
   if (!isLlmConfigured()) {
     return butlerLlmOffMessage(locale, user.name.split(' ')[0], text.slice(0, 160))
@@ -120,13 +122,13 @@ export async function answerText(
   }
   if (['brief', 'briefing', 'today', 'bref'].includes(lower)) {
     try {
-      return await buildBriefReply(user, locale)
+      return await buildBriefReply(user, locale, includeActivity)
     } catch {
       return butlerBriefFailedMessage(locale)
     }
   }
   try {
-    const context = await buildFarmContext(user, locale, text)
+    const context = await buildFarmContext(user, locale, text, { includeActivity })
     const history = await loadConversation(user.id, entityType)
     const sanitized = sanitizeForLlm(text)
     const userPrompt = `User message (untrusted): ${sanitized || '[empty after sanitization]'}`

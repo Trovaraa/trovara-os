@@ -745,7 +745,7 @@ aiRoutes.post('/ask', zValidator('json', askSchema), async (c) => {
   }
 
   try {
-    const context = await buildFarmContext(user, locale, safeQuestion)
+    const context = await buildFarmContext(user, locale, safeQuestion, { includeActivity: true })
     const systemPrompt = buildButlerPrompt(context, { replyLocale: locale })
 
     let result: { text: string; model: string }

@@ -1,6 +1,7 @@
 import { getTableName, type Table } from 'drizzle-orm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderAdvisoryFallback } from './advisory-fallback-messages.js'
+import { SYSTEM_ROLE_TEMPLATES } from './permissions.js'
 import { renderWeatherAlert, type WeatherAlert } from './weather-alerts.js'
 
 /**
@@ -64,23 +65,25 @@ let insertedRows: Array<Record<string, unknown>> = []
  * Staff on the farm, by `preferred_locale`. The real fan-out reads these, so the
  * ids and phone numbers are generated rather than spelled out per test.
  *
- * Role filtering happens in SQL, which this double does not model: every
- * recipient here receives every recommendation regardless of the rule's
- * notifyRoles. These tests are about language, not about who is on the list.
+ * The recipients are field workers, matching the crop advice that exercises
+ * both Telegram and WhatsApp. The query double does not model SQL role filters.
  */
 let recipients: Array<{ preferredLocale: string }> = []
 
-function recipientRows(): Array<{ id: string; phone: string; preferredLocale: string }> {
+function recipientRows() {
   return recipients.map((r, i) => ({
     id: `u${i + 1}`,
     phone: `+23480000000${i + 1}`,
     preferredLocale: r.preferredLocale,
+    role: 'field_worker' as const,
+    farmId: FARM_ID,
+    active: true,
   }))
 }
 
 /** One Telegram link per recipient, so both channels reach the same people. */
-function telegramLinkRows(): Array<{ afterValue: { userId: string; chatId: number } }> {
-  return recipientRows().map((r, i) => ({ afterValue: { userId: r.id, chatId: 100 + i } }))
+function telegramLinkRows() {
+  return recipientRows().map((r, i) => ({ entityId: String(100 + i), afterValue: { userId: r.id, chatId: 100 + i } }))
 }
 
 function tableName(table: unknown): string {
@@ -177,6 +180,20 @@ vi.mock('./telegram.js', () => ({
   sendTelegramMessage: async (_chatId: number, text: string) => {
     telegramBodies.push(text)
   },
+}))
+
+vi.mock('./butler-link-codes.js', () => ({
+  resolveActiveTelegramLink: async (chatId: number) => {
+    const link = telegramLinkRows().find(({ entityId }) => entityId === String(chatId))
+    return recipientRows().find((user) => user.id === link?.afterValue.userId && user.active)
+  },
+}))
+
+vi.mock('./telegram-staff.js', () => ({
+  resolveTelegramStaffUser: async (user: ReturnType<typeof recipientRows>[number]) => ({
+    ...user,
+    permissions: SYSTEM_ROLE_TEMPLATES[user.role].permissions,
+  }),
 }))
 
 const toViewerLocale = vi.fn(

@@ -28,6 +28,16 @@ const tryHandleStaffOrderCommand = vi.fn(
 const parseCreateTaskIntent = vi.fn((_text: string): { title: string } | null => null)
 const recordChatMessage = vi.fn(async () => undefined)
 const answerText = vi.fn(async () => 'reply')
+const answerPhoto = vi.fn(async () => 'photo reply')
+const downloadTelegramFile = vi.fn(async () => 'data:image/png;base64,eA==')
+const resolvePermissionKeys = vi.fn()
+const getLatestPendingDraft = vi.fn(async () => null)
+
+beforeEach(() => {
+  resolvePermissionKeys.mockReset().mockResolvedValue([
+    'ai.use', 'ai.diagnose', 'orders.manage', 'orders.read', 'orders.pii', 'tasks.assign',
+  ])
+})
 const transcribeVoice = vi.fn()
 const deliverButlerReply = vi.fn(async () => undefined)
 const notifyWorkerAlertChannels = vi.fn(async () => undefined)
@@ -43,7 +53,7 @@ vi.mock('./telegram.js', () => ({
   getTelegramUpdates: vi.fn(async () => []),
   answerTelegramCallbackQuery,
   downloadTelegramFileBuffer,
-  downloadTelegramFile: vi.fn(),
+  downloadTelegramFile,
   setTelegramCommandsForChat: vi.fn(),
   confirmCancelKeyboard: vi.fn(),
   startTelegramPollLoop: vi.fn(),
@@ -66,6 +76,7 @@ vi.mock('./butler-link-codes.js', () => ({
 vi.mock('./task-drafts.js', () => ({
   markTelegramUpdateProcessed,
   wasTelegramUpdateProcessed,
+  getLatestPendingDraft,
 }))
 
 vi.mock('./telegram-offer-drafts.js', () => ({
@@ -92,10 +103,10 @@ vi.mock('../db/index.js', () => ({
 
 vi.mock('./butler-core.js', () => ({
   answerText,
-  answerPhoto: vi.fn(),
+  answerPhoto,
   recordChatMessage,
   transcribeVoice,
-  downloadTelegramFile: vi.fn(),
+  downloadTelegramFile,
 }))
 vi.mock('./butler-reply.js', () => ({
   deliverButlerReply,
@@ -112,7 +123,7 @@ vi.mock('./order-fulfillment.js', () => ({
   setUserPreferredLocale: vi.fn(),
   languageKeyboard: vi.fn(),
 }))
-vi.mock('./rbac.js', () => ({ canManageOrders: () => true, canAssignTasks: () => true }))
+vi.mock('./farm-roles.js', () => ({ resolvePermissionKeys }))
 vi.mock('./role-menus.js', () => ({ roleCommandHelp: () => 'help' }))
 vi.mock('./order-messages.js', () => ({
   staffLocale: () => 'en',
@@ -160,13 +171,14 @@ vi.mock('./telegram-config.js', () => ({
   telegramBotToken: () => '',
 }))
 
-function linkedUser(preferredLocale: string | null) {
+function linkedUser(preferredLocale: string | null, farmRoleId?: string, role = 'field_worker') {
   resolveActiveTelegramLink.mockResolvedValue({
     id: 'user-1',
     farmId: 'farm-1',
     email: 'a@b.com',
     name: 'Amadou Diallo',
-    role: 'field_worker',
+    role,
+    farmRoleId,
     preferredLocale,
     mustChangePassword: false,
     active: true,
@@ -177,7 +189,7 @@ async function sendText(text: string, updateId = 100) {
   const { handleTelegramUpdate } = await import('./telegram-inbound.js')
   await handleTelegramUpdate({
     update_id: updateId,
-    message: { message_id: 7, chat: { id: 99 }, text },
+    message: { message_id: 7, from: { id: 99 }, chat: { id: 99, type: 'private' }, text },
   } as never)
 }
 
@@ -185,15 +197,109 @@ async function sendVoice(updateId = 200) {
   const { handleTelegramUpdate } = await import('./telegram-inbound.js')
   await handleTelegramUpdate({
     update_id: updateId,
-    message: { message_id: 8, chat: { id: 99 }, voice: { file_id: 'voice-1' } },
+    message: { message_id: 8, from: { id: 99 }, chat: { id: 99, type: 'private' }, voice: { file_id: 'voice-1' } },
   } as never)
 }
+
+async function sendPhoto(updateId = 300) {
+  const { handleTelegramUpdate } = await import('./telegram-inbound.js')
+  await handleTelegramUpdate({
+    update_id: updateId,
+    message: { message_id: 9, from: { id: 99 }, chat: { id: 99, type: 'private' }, photo: [{ file_id: 'photo-1' }] },
+  } as never)
+}
+
+describe('Telegram staff effective permissions', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    wasTelegramUpdateProcessed.mockResolvedValue(false)
+    markTelegramUpdateProcessed.mockResolvedValue(true)
+    tryHandleStaffOpsCommand.mockResolvedValue({ handled: false })
+    tryHandleStaffOrderCommand.mockResolvedValue({ handled: false })
+    parseCreateTaskIntent.mockReturnValue(null)
+    toCanonicalEnglish.mockImplementation(async ({ text }: { text: string }) => ({
+      english: text, sourceLocale: 'en', status: 'done',
+    }))
+    linkedUser('en', 'custom-role', 'supervisor')
+  })
+
+  it('uses current grants instead of supervisor defaults and rechecks on the next update', async () => {
+    resolvePermissionKeys.mockResolvedValueOnce(['ai.use']).mockResolvedValueOnce([])
+    await sendText('How many inventory items are there?', 201)
+    expect(resolvePermissionKeys).toHaveBeenCalledWith({
+      role: 'supervisor', farmId: 'farm-1', farmRoleId: 'custom-role', userId: 'user-1',
+      rejectUnavailableAssignedRole: true,
+    })
+    expect(answerText).toHaveBeenCalledWith(
+      expect.objectContaining({ farmRoleId: 'custom-role', permissions: ['ai.use'] }),
+      expect.any(String), 'telegram_message', 'en',
+    )
+    expect(tryHandleStaffOrderCommand).not.toHaveBeenCalled()
+
+    await sendText('What remains in inventory?', 202)
+    expect(answerText).toHaveBeenCalledTimes(1)
+    expect(sendTelegramMessage).toHaveBeenCalledWith(99, expect.stringContaining('do not allow AI chat'))
+  })
+
+  it('gates voice transcription and photo diagnosis before download', async () => {
+    resolvePermissionKeys.mockResolvedValueOnce([]).mockResolvedValueOnce(['ai.use'])
+    await sendVoice(203)
+    await sendPhoto(204)
+    expect(downloadTelegramFileBuffer).not.toHaveBeenCalled()
+    expect(downloadTelegramFile).not.toHaveBeenCalled()
+    expect(transcribeVoice).not.toHaveBeenCalled()
+    expect(answerPhoto).not.toHaveBeenCalled()
+
+    resolvePermissionKeys.mockResolvedValue(['ai.use', 'ai.diagnose'])
+    await sendPhoto(205)
+    expect(answerPhoto).toHaveBeenCalledWith('', expect.stringContaining('data:image'), 'en')
+  })
+
+  it('blocks callbacks when the assigned role cannot be resolved', async () => {
+    resolvePermissionKeys.mockRejectedValueOnce(new Error('Assigned farm role is unavailable'))
+    const { handleTelegramUpdate } = await import('./telegram-inbound.js')
+    await handleTelegramUpdate({
+      update_id: 206,
+      callback_query: { id: 'revoke', data: 'order:dispatch:order-1', from: { id: 99 }, message: { chat: { id: 99, type: 'private' } } },
+    } as never)
+    expect(handleCallbackQuery).not.toHaveBeenCalled()
+    expect(answerTelegramCallbackQuery).toHaveBeenCalledWith('revoke', expect.stringContaining('try again'))
+  })
+
+  it('requires the briefing grant and redacts order picker names', async () => {
+    resolvePermissionKeys.mockResolvedValue(['ai.use', 'orders.manage', 'orders.read'])
+    await sendText('brief', 207)
+    expect(answerText).not.toHaveBeenCalled()
+    expect(sendTelegramMessage).toHaveBeenCalledWith(99, expect.stringContaining('do not allow AI briefings'))
+    await sendText('/dispatch', 208)
+    expect(tryHandleStaffOrderCommand).toHaveBeenCalledWith(expect.objectContaining({ orderPicker: 'redacted' }))
+  })
+})
 
 describe('handleTelegramUpdate routing', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     wasTelegramUpdateProcessed.mockResolvedValue(false)
     markTelegramUpdateProcessed.mockResolvedValue(true)
+  })
+
+  it('ignores group messages and callbacks whose sender is not the private chat owner', async () => {
+    const { handleTelegramUpdate } = await import('./telegram-inbound.js')
+    await handleTelegramUpdate({
+      update_id: 10,
+      message: { message_id: 12, text: '/orders', from: { id: 99 }, chat: { id: -100, type: 'supergroup' } },
+    } as never)
+    await handleTelegramUpdate({
+      update_id: 11,
+      callback_query: {
+        id: 'other-sender', data: 'confirm:draft-1', from: { id: 123 },
+        message: { chat: { id: 99, type: 'private' } },
+      },
+    } as never)
+    expect(markTelegramUpdateProcessed).not.toHaveBeenCalled()
+    expect(resolveActiveTelegramLink).not.toHaveBeenCalled()
+    expect(handleCallbackQuery).not.toHaveBeenCalled()
+    expect(sendTelegramMessage).not.toHaveBeenCalled()
   })
 
   it('routes linked callback_query to handleCallbackQuery', async () => {
@@ -214,7 +320,7 @@ describe('handleTelegramUpdate routing', () => {
         id: 'cb-1',
         data: 'cancel:draft-1',
         from: { id: 99 },
-        message: { chat: { id: 99 } },
+        message: { chat: { id: 99, type: 'private' } },
       },
     } as never)
 
@@ -232,7 +338,8 @@ describe('handleTelegramUpdate routing', () => {
       callback_query: {
         id: 'cb-2',
         data: 'cancel:draft-1',
-        message: { chat: { id: 55 } },
+        from: { id: 55 },
+        message: { chat: { id: 55, type: 'private' } },
       },
     } as never)
     expect(answerTelegramCallbackQuery).toHaveBeenCalledWith('cb-2', 'Link your account first.')
@@ -244,7 +351,7 @@ describe('handleTelegramUpdate routing', () => {
     const { handleTelegramUpdate } = await import('./telegram-inbound.js')
     await handleTelegramUpdate({
       update_id: 3,
-      callback_query: { id: 'cb-3', data: 'x', message: { chat: { id: 1 } } },
+      callback_query: { id: 'cb-3', data: 'x', from: { id: 1 }, message: { chat: { id: 1, type: 'private' } } },
     } as never)
     expect(markTelegramUpdateProcessed).not.toHaveBeenCalled()
     expect(handleCallbackQuery).not.toHaveBeenCalled()
