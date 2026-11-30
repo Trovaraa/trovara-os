@@ -1,6 +1,7 @@
 import { and, desc, eq, gte, sql } from 'drizzle-orm'
 import { db } from '../db/index.js'
 import { farmEvents } from '../db/schema.js'
+import { renderAssistantDeliveryTable } from './assistant-customer-events.js'
 import type { SessionUser } from './session.js'
 import { recordFarmEvent } from './farm-events.js'
 import { buildFarmContext } from './farm-context.js'
@@ -126,6 +127,11 @@ export async function answerText(
   // Staff preferred language wins for the whole butler lifecycle (not message heuristics).
   const locale: ReplyLocale = resolveStaffReplyLocale(localeHint)
   const includeActivity = entityType === 'telegram_message'
+
+  if (includeActivity && locale === 'en') {
+    const table = await renderAssistantDeliveryTable(user, text, true).catch(() => null)
+    if (table) return table
+  }
 
   if (!isLlmConfigured()) {
     return butlerLlmOffMessage(locale, user.name.split(' ')[0], text.slice(0, 160))

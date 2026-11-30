@@ -13,6 +13,7 @@ import {
   paymentAttempts,
   paymentReceipts,
   paymentRefunds,
+  products,
 } from '../db/schema.js'
 import { orderReference } from './customer-cart.js'
 import { deliveryVerificationsForOrders, emptyDeliveryVerification } from './order-delivery-reports.js'
@@ -108,11 +109,87 @@ function reportSummary(verification: typeof emptyDeliveryVerification, fullConfi
   ]
 }
 
+function deliveryItemsForOrder(orderId: string, farmId: string) {
+  return db.select({
+    id: orderItems.id,
+    productName: orderItems.productName,
+    unit: orderItems.unit,
+    quantity: orderItems.quantity,
+    productId: products.id,
+    sku: products.sku,
+  }).from(orderItems)
+    .leftJoin(products, and(eq(products.id, orderItems.productId), eq(products.farmId, farmId)))
+    .where(eq(orderItems.orderId, orderId)).orderBy(orderItems.id).limit(ITEM_LIMIT + 1)
+}
+
+function deliveryRows(items: Awaited<ReturnType<typeof deliveryItemsForOrder>>, verification: typeof emptyDeliveryVerification) {
+  const dispatch = new Map(verification.dispatch?.items.map(({ orderItemId, quantity }) => [orderItemId, quantity]))
+  const receipt = new Map(verification.customer?.items.map(({ orderItemId, quantity }) => [orderItemId, quantity]))
+  return items.slice(0, ITEM_LIMIT).map((item) => ({
+    name: itemLabel(item.productName, 'Unspecified', 60),
+    unit: itemLabel(item.unit, 'units', 20),
+    quantity: item.quantity,
+    handoff: dispatch.get(item.id),
+    received: receipt.get(item.id),
+    productId: item.productId ?? 'unavailable',
+    sku: item.sku && /^(?!(?:sk|rk)_(?:test|live)_)[A-Za-z0-9][A-Za-z0-9_-]{1,39}$/i.test(item.sku)
+      ? item.sku : 'unavailable',
+  }))
+}
+
+function findOrderByReference(farmId: string, ref: string) {
+  const lookup = /^TRV-ORD-[0-9A-F]{6}$/.test(ref)
+    ? eq(sql<string>`upper(left(${orders.id}::text, 6))`, ref.slice(8))
+    : /^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/.test(ref) ? eq(orders.id, ref) : null
+  return lookup ? db.select(orderFields).from(orders).where(and(eq(orders.farmId, farmId), lookup)).limit(2) : []
+}
+
+export async function renderAssistantDeliveryTable(user: SessionUser, question: string, plainText = false): Promise<string | null> {
+  if (!/\b(?:delivery|handoff)\s+table\b|\btable\b[^.?!]{0,80}\b(?:delivery|delivered)\s+items?\b/i.test(question)) return null
+  if (user.role === 'field_worker' || !hasPermission(user, 'orders.read') || requestedCustomer(question)) return null
+  const refs = requestedOrders(question.replace(/\bRV-ORD-/gi, 'TRV-ORD-'))
+  if (refs.length > 1) return null
+  // Questions with other selectors still use the assistant's normal activity lookup.
+  if (!refs.length && /\b(?:for|from|since|after|before|between|today|yesterday|last|this|week|month|year)\b|\d{4}-\d{2}-\d{2}/i.test(question)) return null
+  const matches = refs.length
+    ? await findOrderByReference(user.farmId, refs[0]!)
+    : await db.select({ id: orders.id }).from(orders).where(eq(orders.farmId, user.farmId))
+      .orderBy(desc(orders.updatedAt), desc(orders.createdAt)).limit(RECENT_ORDER_LIMIT)
+  const [order] = matches
+  if (!order) return refs.length ? 'No matching order found in this farm.' : 'No orders on record for this farm.'
+  if (matches.length > 1) {
+    return refs.length
+      ? `${refs[0]} matches more than one order. Please use the full order ID.`
+      : `Which order should I show? Recent references: ${matches.map(({ id }) => orderReference(id)).join(', ')}.`
+  }
+
+  const { id } = order
+  const [items, verifications] = await Promise.all([deliveryItemsForOrder(id, user.farmId), deliveryVerificationsForOrders([id])])
+  const heading = `Order ${orderReference(id)}`
+  if (!items.length) return `${heading}\n\nNo itemized lines on record.`
+
+  const showProductId = /\b(?:product\s+ids?|uuids?)\b/i.test(question)
+  const headers = ['Item', 'SKU', ...(showProductId ? ['Product ID'] : []), 'Ordered', 'Dispatch handoff', 'Customer confirmed']
+  // Keep the entire Telegram reply within a single message even with full UUIDs.
+  const displayLimit = plainText ? 12 : ITEM_LIMIT
+  const rows = deliveryRows(items, verifications.get(id) ?? emptyDeliveryVerification).slice(0, displayLimit).map((row) => {
+    const format = (quantity: number | undefined) => quantity === undefined ? 'Unrecorded' : `${quantity} ${row.unit}`
+    return [row.name, row.sku, ...(showProductId ? [row.productId] : []), format(row.quantity), format(row.handoff), format(row.received)]
+      .map((cell) => cell.replace(/[*`]/g, ''))
+  })
+  const lines = plainText
+    ? rows.map(([item, ...values]) => `${item}\n${values.map((value, i) => `${headers[i + 1]} ${value}`).join(' · ')}`)
+    : [headers, headers.map(() => '---'), ...rows].map((cells) => `| ${cells.join(' | ')} |`)
+  const separator = plainText ? '\n\n' : '\n'
+  const result = [heading, lines.join(separator)]
+  if (items.length > displayLimit) result.push(`Showing the first ${displayLimit} items.`)
+  return result.join('\n\n')
+}
+
 async function orderActivity(user: SessionUser, order: OrderActivityRow, showContactActivity: boolean) {
   const scope = eq(orders.farmId, user.farmId)
   const [items, verificationByOrder, attempts, invoiceRows, receipts, refunds, lots, tickets, inquiries] = await Promise.all([
-    db.select({ id: orderItems.id, productName: orderItems.productName, unit: orderItems.unit, quantity: orderItems.quantity })
-      .from(orderItems).where(eq(orderItems.orderId, order.id)).orderBy(orderItems.id).limit(ITEM_LIMIT + 1),
+    deliveryItemsForOrder(order.id, user.farmId),
     deliveryVerificationsForOrders([order.id]),
     db.select({ status: paymentAttempts.status, createdAt: paymentAttempts.createdAt, paidAt: paymentAttempts.paidAt })
       .from(paymentAttempts).where(and(eq(paymentAttempts.farmId, user.farmId), eq(paymentAttempts.orderId, order.id)))
@@ -144,22 +221,19 @@ async function orderActivity(user: SessionUser, order: OrderActivityRow, showCon
   ])
 
   const verification = verificationByOrder.get(order.id) ?? emptyDeliveryVerification
-  const dispatch = new Map(verification.dispatch?.items.map(({ orderItemId, quantity }) => [orderItemId, quantity]))
-  const receipt = new Map(verification.customer?.items.map(({ orderItemId, quantity }) => [orderItemId, quantity]))
+  const rows = deliveryRows(items, verification)
   const fullConfirmation = Boolean(verification.customer && items.length && items.length <= ITEM_LIMIT &&
-    verification.customer.items.length === items.length && items.every((item) => receipt.get(item.id) === item.quantity))
+    verification.customer.items.length === items.length && rows.every((item) => item.received === item.quantity))
   const lines = [...orderSummary(order), ...reportSummary(verification, fullConfirmation)]
   if (!items.length) lines.push('  No itemized lines on record.')
-  for (const item of items.slice(0, ITEM_LIMIT)) {
-    const sent = dispatch.get(item.id)
-    const received = receipt.get(item.id)
+  for (const item of rows) {
+    const { handoff: sent, received } = item
     const differences = [
       sent !== undefined && sent !== item.quantity && 'handoff differs from order',
       received !== undefined && received !== item.quantity && 'receipt differs from order',
       sent !== undefined && received !== undefined && sent !== received && 'handoff and receipt differ',
     ].filter(Boolean)
-    const unit = itemLabel(item.unit, 'units', 20)
-    lines.push(`  Item ${itemLabel(item.productName, 'Unspecified', 60)} | ordered ${item.quantity} ${unit} | handoff ${sent ?? 'unrecorded'} | received ${received ?? 'unrecorded'}${differences.length ? ` | ${differences.join(', ')}` : ''}`)
+    lines.push(`  Item ${item.name} | ordered ${item.quantity} ${item.unit} | handoff ${sent ?? 'unrecorded'} | received ${received ?? 'unrecorded'}${differences.length ? ` | ${differences.join(', ')}` : ''} | product ID ${item.productId} | SKU ${item.sku}`)
   }
   if (items.length > ITEM_LIMIT) lines.push(`  Item list truncated at ${ITEM_LIMIT} lines.`)
   for (const attempt of attempts.slice(0, RELATED_RECORD_LIMIT)) {
@@ -200,10 +274,7 @@ export async function buildAssistantCustomerEvents(
     const lines: string[] = []
     const viewed = new Set<string>()
     for (const ref of refs.slice(0, REQUESTED_ORDER_LIMIT)) {
-      const lookup = /^TRV-ORD-[0-9A-F]{6}$/.test(ref)
-        ? eq(sql<string>`upper(left(${orders.id}::text, 6))`, ref.slice(8))
-        : /^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/.test(ref) ? eq(orders.id, ref) : null
-      const matches = lookup ? await db.select(orderFields).from(orders).where(and(farm, lookup)).limit(2) : []
+      const matches = await findOrderByReference(user.farmId, ref)
       if (matches.length > 1) {
         lines.push(`${ref}: Exact reference is ambiguous. Use the full order ID.`)
       } else if (matches.length === 1) {

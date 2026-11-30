@@ -5,23 +5,24 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { db } from '../db/index.js'
 import {
   aiMessages, auditEvents, farmEvents, farmRolePermissions, farmRoles, farms, orderDeliveryReports,
-  orderItems, orders, users, zones,
+  orderItems, orders, products, users, zones,
 } from '../db/schema.js'
 import { orderReference } from '../lib/customer-cart.js'
 import { createSession, SESSION_COOKIE } from '../lib/session.js'
 import { handleTelegramUpdate } from '../lib/telegram-inbound.js'
 import { aiRoutes } from './ai.js'
 
-const { completeChatHistory, sendTelegramMessage } = vi.hoisted(() => ({
+const { completeChat, completeChatHistory, sendTelegramMessage } = vi.hoisted(() => ({
+  completeChat: vi.fn(async (_prompt: string, text: string) => ({ text, model: 'test' })),
   completeChatHistory: vi.fn(async (_prompt: string, _history: Array<{ content: string }>) =>
     ({ text: 'Synthetic activity answer', model: 'test' })),
-  sendTelegramMessage: vi.fn(async () => undefined),
+  sendTelegramMessage: vi.fn(async (_chatId: number | string, _text: string) => undefined),
 }))
 
 vi.mock('../lib/llm.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../lib/llm.js')>(),
   isLlmConfigured: () => true,
-  completeChat: vi.fn(async (_prompt: string, text: string) => ({ text, model: 'test' })),
+  completeChat,
   completeChatHistory,
 }))
 
@@ -37,6 +38,8 @@ const userId = randomUUID()
 const orderId = randomUUID()
 const foreignOrderId = randomUUID()
 const itemId = randomUUID()
+const productId = randomUUID()
+const foreignProductId = randomUUID()
 const zoneId = randomUUID()
 const chatId = randomInt(100_000_000, 999_999_999)
 const question = `Show recent zone activity and the dispatch and customer confirmation for ${orderReference(orderId)}`
@@ -86,8 +89,14 @@ beforeAll(async () => {
       status: 'delivered', paymentStatus: 'paid', source: 'web', createdAt, deliveredAt,
     },
   ])
+  await db.insert(products).values([
+    { id: productId, farmId, sku: 'LOCAL-TOMATO-1', name: 'Catalogue tomatoes', unit: 'kg', active: false },
+    { id: foreignProductId, farmId: otherFarmId, sku: 'FOREIGN-CATALOGUE-1', name: 'Foreign catalogue product' },
+  ])
   await db.insert(orderItems).values([
-    { id: itemId, orderId, productName: 'Synthetic tomatoes', unit: 'kg', quantity: 2 },
+    { id: itemId, orderId, productId, productName: 'Synthetic tomatoes', unit: 'kg', quantity: 2 },
+    { orderId, productId: foreignProductId, productName: 'Invalid catalogue link', unit: 'kg', quantity: 1 },
+    { orderId, productName: 'Manual item', unit: 'kg', quantity: 1 },
     { orderId: foreignOrderId, productName: 'Foreign fixture product', unit: 'kg', quantity: 3 },
   ])
   await db.insert(orderDeliveryReports).values([
@@ -97,6 +106,7 @@ beforeAll(async () => {
 })
 
 beforeEach(() => {
+  completeChat.mockClear()
   completeChatHistory.mockClear()
   sendTelegramMessage.mockClear()
 })
@@ -118,17 +128,129 @@ function askOnTelegram(text: string) {
 }
 
 describe('shared assistant activity with live custom role grants', () => {
+  it('renders the exact delivery order as a Markdown table without model calls', async () => {
+    const ref = orderReference(orderId)
+    const response = await askOnWeb(`Show the delivery table for ${ref} with product IDs and SKUs`)
+    expect(response.status).toBe(200)
+    const { answer, placeholder } = await response.json() as { answer: string; placeholder: boolean }
+    expect(placeholder).toBe(false)
+    const [heading, ...lines] = answer.trim().split('\n')
+    expect(heading.replaceAll('**', '')).toBe(`Order ${ref}`)
+    expect(lines.some(line => /^\|\s*[-:]+\s*\|/.test(line))).toBe(true)
+    const row = lines.find(line => line.startsWith('|') && line.includes('Synthetic tomatoes'))
+    expect(row).toContain('LOCAL-TOMATO-1')
+    expect(row).toContain(productId)
+    expect(row?.split('|').map(cell => cell.trim()).filter(cell => /^\**\d+(?:\s*kg)?\**$/i.test(cell))).toEqual([
+      expect.stringMatching(/^\**2(?:\s*kg)?\**$/i),
+      expect.stringMatching(/^\**1(?:\s*kg)?\**$/i),
+      expect.stringMatching(/^\**2(?:\s*kg)?\**$/i),
+    ])
+    expect(answer).not.toContain(foreignProductId)
+    expect(answer).not.toContain(itemId)
+    expect(answer).not.toMatch(/FOREIGN-CATALOGUE-1|Private fixture buyer/)
+
+    const withoutIds = await askOnWeb(`Show the delivery table for ${ref} with SKUs`)
+    expect(withoutIds.status).toBe(200)
+    const visible = await withoutIds.json() as { answer: string }
+    expect(visible.answer).toContain('LOCAL-TOMATO-1')
+    expect(visible.answer).not.toContain(productId)
+    expect(completeChatHistory).not.toHaveBeenCalled()
+    expect(completeChat).not.toHaveBeenCalled()
+  })
+
+  it('renders the most recent delivery items as separate Telegram lines without model calls', async () => {
+    const ref = orderReference(orderId)
+    await askOnTelegram('Show me a table of the delivery item with their product id')
+    const sent = sendTelegramMessage.mock.calls.find(([, text]) => text.includes('LOCAL-TOMATO-1'))
+    expect(sent?.[0]).toBe(chatId)
+    const reply = sent?.[1] ?? ''
+    expect(reply.trim().split('\n')[0]).toBe(`Order ${ref}`)
+    expect(reply).not.toContain('|')
+    const tomatoIndex = reply.split('\n').findIndex(line => line.includes('Synthetic tomatoes'))
+    const tomatoLine = reply.split('\n')[tomatoIndex] ?? ''
+    const tomatoEntry = reply.split('\n').slice(tomatoIndex).join('\n')
+      .split(/\n[^\n]*(?:Invalid catalogue link|Manual item)/i)[0]
+    expect(tomatoLine).toContain('Synthetic tomatoes')
+    expect(tomatoEntry).toContain('LOCAL-TOMATO-1')
+    expect(tomatoEntry).toContain(productId)
+    expect(tomatoEntry).toMatch(/ordered\s*:?\s*2\b/i)
+    expect(tomatoEntry).toMatch(/(?:dispatch(?:ed)?|handoff)\s*:?\s*1\b/i)
+    expect(tomatoEntry).toMatch(/(?:customer confirm(?:ed|ation)?|received)\s*:?\s*2\b/i)
+    expect(reply).not.toContain(foreignProductId)
+    expect(reply).not.toContain(itemId)
+    expect(reply).not.toMatch(/FOREIGN-CATALOGUE-1|Private fixture buyer/)
+
+    sendTelegramMessage.mockClear()
+    await askOnTelegram(`Show the delivery table for ${ref} with SKUs`)
+    const skuReply = sendTelegramMessage.mock.calls.find(([, text]) => text.includes('LOCAL-TOMATO-1'))
+    expect(skuReply?.[1]).toBeTruthy()
+    expect(skuReply?.[1]).not.toContain(productId)
+    expect(completeChatHistory).not.toHaveBeenCalled()
+    expect(completeChat).not.toHaveBeenCalled()
+  })
+
+  it('asks which order when the farm has more than one candidate and hides foreign-order existence', async () => {
+    const secondOrderId = randomUUID()
+    await db.insert(orders).values({
+      id: secondOrderId, farmId, customerName: 'Second private fixture buyer',
+      status: 'delivered', paymentStatus: 'paid',
+    })
+    try {
+      const noRef = 'Show me a table of the delivery item with their product id'
+      const response = await askOnWeb(noRef)
+      expect(response.status).toBe(200)
+      const { answer } = await response.json() as { answer: string }
+      expect(answer).toContain('Which order should I show?')
+      expect(answer).toContain(orderReference(orderId))
+      expect(answer).toContain(orderReference(secondOrderId))
+      expect(answer).not.toContain(orderReference(foreignOrderId))
+      expect(answer).not.toMatch(/Synthetic tomatoes|Private fixture buyer|Second private fixture buyer/i)
+      await askOnTelegram(noRef)
+      expect(sendTelegramMessage).toHaveBeenCalledWith(chatId, answer)
+
+      const foreign = `Show the delivery table for ${foreignOrderId} with product IDs and SKUs`
+      const missing = `Show the delivery table for ${randomUUID()} with product IDs and SKUs`
+      const responses = await Promise.all([askOnWeb(foreign), askOnWeb(missing)])
+      for (const result of responses) {
+        expect(result.status).toBe(200)
+        expect(await result.json()).toMatchObject({ answer: 'No matching order found in this farm.' })
+      }
+      sendTelegramMessage.mockClear()
+      await askOnTelegram(foreign)
+      await askOnTelegram(missing)
+      expect(sendTelegramMessage.mock.calls).toEqual([
+        [chatId, 'No matching order found in this farm.'],
+        [chatId, 'No matching order found in this farm.'],
+      ])
+      expect(completeChatHistory).not.toHaveBeenCalled()
+      expect(completeChat).not.toHaveBeenCalled()
+    } finally {
+      await db.delete(orders).where(and(eq(orders.id, secondOrderId), eq(orders.farmId, farmId)))
+    }
+  })
+
   it('supplies the same farm and old order evidence to the web and the staff bot', async () => {
     const response = await askOnWeb(question)
     expect(response.status).toBe(200)
     expect(await response.json()).toMatchObject({ placeholder: false, answer: 'Synthetic activity answer' })
     await askOnTelegram(question)
     expect(completeChatHistory).toHaveBeenCalledTimes(2)
+    const [web] = completeChatHistory.mock.calls
+    expect(web[0]).toContain('render them in a Markdown table with one row per item')
+    const [, telegram] = completeChatHistory.mock.calls
+    expect(telegram[0]).toContain('use separate lines with clearly labelled product ID (when requested), SKU')
     for (const [prompt] of completeChatHistory.mock.calls) {
       expect(prompt).toMatch(/zone.*updat|updat.*zone/i)
       expect(prompt).toContain(orderReference(orderId))
       expect(prompt).toMatch(/customer confirmation: 2022-01-11T12:00:00/i)
-      expect(prompt).toMatch(/Synthetic tomatoes.*ordered 2.*handoff 1.*received 2/)
+      expect(prompt).toContain(`Item Synthetic tomatoes | ordered 2 kg | handoff 1 | received 2 | handoff differs from order, handoff and receipt differ | product ID ${productId} | SKU LOCAL-TOMATO-1`)
+      expect(prompt).toMatch(/Item (?:Invalid catalogue link|Manual item).*product ID unavailable \| SKU unavailable/)
+      for (const label of ['Invalid catalogue link', 'Manual item']) {
+        expect(prompt).toContain(`Item ${label} | ordered 1 kg | handoff unrecorded | received unrecorded | product ID unavailable | SKU unavailable`)
+      }
+      expect(prompt).not.toContain('FOREIGN-CATALOGUE-1')
+      expect(prompt).not.toContain(foreignProductId)
+      expect(prompt).not.toContain(itemId)
       expect(prompt).toContain('2022-01-11T12:00:00')
       expect(prompt).not.toMatch(/Private fixture buyer|private zone audit text|private delivery details|Foreign fixture/)
     }
