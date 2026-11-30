@@ -46,6 +46,12 @@ import {
   toViewerLocaleMany,
 } from '../lib/content-locale.js'
 import { resolveStaffReplyLocale } from '../lib/reply-locale.js'
+import {
+  deliveryReportSchema,
+  deliveryVerificationsForOrders,
+  emptyDeliveryVerification,
+  recordDeliveryReport,
+} from '../lib/order-delivery-reports.js'
 
 const createOrderSchema = z.object({
   customerName: z.string().min(1).max(200),
@@ -283,11 +289,13 @@ salesRoutes.get('/', async (c) => {
   // Attach line items (for bot orders; staff orders usually have none).
   // Prefer live catalogue name when productId still links — renames show immediately.
   const orderIds = rows.map((r) => r.id)
+  const deliveryVerifications = await deliveryVerificationsForOrders(orderIds)
   const itemsByOrder: Record<string, unknown[]> = {}
   if (orderIds.length) {
     const itemRows = await db
       .select({
         orderId: orderItems.orderId,
+        orderItemId: orderItems.id,
         productName: sql<string>`coalesce(${products.name}, ${orderItems.productName})`,
         unit: orderItems.unit,
         quantity: orderItems.quantity,
@@ -310,6 +318,7 @@ salesRoutes.get('/', async (c) => {
         hasInvoice: Boolean(invoiceId),
         reference: orderReference(r.id),
         items: itemsByOrder[r.id] ?? [],
+        deliveryVerification: deliveryVerifications.get(r.id) ?? emptyDeliveryVerification,
       },
       user,
     )
@@ -322,6 +331,29 @@ salesRoutes.get('/', async (c) => {
 
   return c.json({ orders: localized })
 })
+
+salesRoutes.post(
+  '/:id/delivery-handoff',
+  zValidator('param', z.object({ id: z.uuid() })),
+  zValidator('json', deliveryReportSchema),
+  async (c) => {
+    const user = c.get('user')
+    if (user.role === 'field_worker' || !hasPermission(user, 'orders.read') || !canManageOrders(user)) {
+      return c.json({ error: 'Forbidden' }, 403)
+    }
+
+    const result = await recordDeliveryReport({
+      orderId: c.req.valid('param').id,
+      farmId: user.farmId,
+      side: 'dispatch',
+      actorId: user.id,
+      items: c.req.valid('json').items,
+    })
+    c.header('Cache-Control', 'no-store')
+    if (result.error) return c.json({ error: result.error }, result.status)
+    return c.json({ deliveryVerification: result.deliveryVerification })
+  },
+)
 
 // Customer profile: identity (channel + handle) plus their full order history and
 // inquiry count for this farm. Powers the Sales drill-down for bot customers.

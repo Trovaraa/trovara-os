@@ -62,7 +62,7 @@ jobs:
       - name: Run API tests
         run: npm test -w api
 
-      - name: Verify Assistant and Telegram order access
+      - name: Verify delivery reports and Assistant order access
         run: npm run test:assistant-integration -w api
 
       - name: Run OS app tests

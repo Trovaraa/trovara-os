@@ -10,7 +10,10 @@ if (!['localhost', '127.0.0.1'].includes(url.hostname) ||
 
 export default defineConfig({
   test: {
-    include: ['src/routes/assistant-events-checkout.integration.ts'],
+    include: [
+      'src/routes/assistant-events-checkout.integration.ts',
+      'src/routes/order-delivery-checkout.integration.ts',
+    ],
     testTimeout: 20_000,
     hookTimeout: 20_000,
     env: { DATABASE_URL: connection, NODE_ENV: 'test' },
